@@ -210,6 +210,11 @@ func TestGroupLabelFromLead(t *testing.T) {
 		{"Fix login", "", "Fix login"},
 		{"Fix login", "BRZ-12", "BRZ-12 · Fix login"},
 		{"brz-12 fix login", "BRZ-12", "brz-12 fix login"}, // already leads with it
+		{"BRZ-12", "BRZ-12", "BRZ-12"},
+		{"brz-12-fix-login", "BRZ-12", "brz-12-fix-login"},
+		// A longer identifier is a different ticket, not this one.
+		{"BRZ-123 follow-up", "BRZ-12", "BRZ-12 · BRZ-123 follow-up"},
+		{"BRZ-12A notes", "BRZ-12", "BRZ-12 · BRZ-12A notes"},
 	} {
 		if got := GroupLabelFromLead(tc.title, tc.id); got != tc.want {
 			t.Errorf("GroupLabelFromLead(%q, %q) = %q, want %q", tc.title, tc.id, got, tc.want)

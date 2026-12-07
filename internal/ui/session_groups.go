@@ -290,6 +290,7 @@ func (h *Home) moveSessionToGroup(gid string) {
 	}
 	h.retireLeadIfLeaving(s, old)
 	s.SetGroupID(gid)
+	h.forgetScopedStateIfLeft(old, session.GetRepoRoot(s.ProjectPath))
 	h.markGroupsChanged()
 	h.collectEmptyGroups()
 	h.revealSession(s)
@@ -320,6 +321,7 @@ func (h *Home) createGroupForSession(sessionID, name string) {
 	old := h.effectiveGroup(s)
 	h.retireLeadIfLeaving(s, old)
 	s.SetGroupID(g.ID)
+	h.forgetScopedStateIfLeft(old, session.GetRepoRoot(s.ProjectPath))
 	h.sessionGroups = append(h.sessionGroups, g)
 	h.markGroupsChanged()
 	h.collectEmptyGroups()
@@ -470,6 +472,22 @@ func (h *Home) forgetScopedState(scope, repo string) {
 	originKey := scopedKey(scope, OriginExpandKey(origin))
 	h.clearCollapse(originKey)
 	h.clearGroupSnooze(originKey)
+}
+
+// forgetScopedStateIfLeft runs forgetScopedState once group scope no longer
+// holds a session in checkout repo — the checkout's rows are gone from the
+// group, whether its last session there was deleted (by its row's `d`, which
+// carries no scope) or moved out. Call it after the session has left.
+func (h *Home) forgetScopedStateIfLeft(scope, repo string) {
+	if scope == "" {
+		return
+	}
+	for _, s := range h.groupMembers(scope) {
+		if session.GetRepoRoot(s.ProjectPath) == repo {
+			return
+		}
+	}
+	h.forgetScopedState(scope, repo)
 }
 
 // storedGroupID reads session id's group_id as SQLite holds it now, which can

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/brizzai/fleet/internal/debuglog"
 )
@@ -312,10 +314,22 @@ func (s *StateDB) CreateGroupFor(g *Group, sessionID string) error {
 // led by the ticket the lead's branch carries when there is one ("BRZ-12 ·
 // Fix login"). One spelling for the TUI and `fleet remove`, which freezes it.
 func GroupLabelFromLead(title, ticketID string) string {
-	if ticketID != "" && !strings.HasPrefix(strings.ToUpper(title), ticketID) {
+	if ticketID != "" && !titleLeadsWithID(title, ticketID) {
 		return ticketID + " · " + title
 	}
 	return title
+}
+
+// titleLeadsWithID reports whether title already opens with ticket id, case
+// aside, as a whole identifier: "BRZ-123 follow-up" does not open with BRZ-12,
+// and taking it as if it did labelled the group with the wrong ticket.
+func titleLeadsWithID(title, id string) bool {
+	upper := strings.ToUpper(title)
+	if !strings.HasPrefix(upper, id) {
+		return false
+	}
+	next, _ := utf8.DecodeRuneInString(upper[len(id):])
+	return next == utf8.RuneError || (!unicode.IsLetter(next) && !unicode.IsDigit(next))
 }
 
 // SessionGroupIDs returns every session's group id, keyed by session id. The

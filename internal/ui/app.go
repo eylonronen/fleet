@@ -6916,7 +6916,9 @@ func (h *Home) deferDelete(msg sessionDeleteMsg) (tea.Model, tea.Cmd) {
 	// Remove from memory, slot bindings included. Slot bindings do NOT survive
 	// undo: restoring the session via `u` leaves it unbound, and the user can
 	// re-press Alt+<N> to rebind.
+	leftGroup := h.effectiveGroup(s)
 	h.forgetSession(msg.id)
+	h.forgetScopedStateIfLeft(leftGroup, repoPath)
 	h.rebuildFlatItems()
 	h.clampCursor()
 

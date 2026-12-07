@@ -415,6 +415,61 @@ func TestGroupScopedDeleteForgetsItsScopedSnooze(t *testing.T) {
 	}
 }
 
+// The same holds however the checkout's last session leaves the group: deleted
+// from its own row (whose delete carries no scope) or moved out. While another
+// session of that checkout is still in the group, its snooze stays.
+func TestScopedSnoozeGoesWithTheCheckoutsLastSession(t *testing.T) {
+	setup := func(t *testing.T, n int) (*Home, []*session.Session, string) {
+		h := adoptTestHome(t)
+		g := &session.Group{ID: "g1", CreatedAt: time.Now()}
+		if err := h.storage.CreateGroup(g); err != nil {
+			t.Fatal(err)
+		}
+		h.sessionGroups = []*session.Group{g}
+		var ss []*session.Session
+		for i := 0; i < n; i++ {
+			s := groupedSession(t, "member", "/tmp/grp-snooze-row", "g1")
+			if err := h.storage.SaveSession(s.ToRow()); err != nil {
+				t.Fatal(err)
+			}
+			ss = append(ss, s)
+		}
+		h.sessions = ss
+		h.rebuildSessionMap()
+		repo := session.GetRepoRoot(ss[0].ProjectPath)
+		h.groupSnooze[scopedKey("g1", repo)] = time.Now().Add(time.Hour)
+		return h, ss, repo
+	}
+	snoozed := func(h *Home, repo string) bool {
+		_, ok := h.groupSnooze[scopedKey("g1", repo)]
+		return ok
+	}
+
+	t.Run("row delete of the last one", func(t *testing.T) {
+		h, ss, repo := setup(t, 1)
+		h.deferDelete(sessionDeleteMsg{id: ss[0].ID})
+		if snoozed(h, repo) {
+			t.Fatal("the group's snooze outlived the checkout's last session in it")
+		}
+	})
+	t.Run("row delete with one left", func(t *testing.T) {
+		h, ss, repo := setup(t, 2)
+		h.deferDelete(sessionDeleteMsg{id: ss[0].ID})
+		if !snoozed(h, repo) {
+			t.Fatal("cleared the snooze of a checkout still in the group")
+		}
+	})
+	t.Run("moved out", func(t *testing.T) {
+		h, ss, repo := setup(t, 1)
+		h.rebuildFlatItems()
+		h.cursor = (contextMenuTarget{sessionID: ss[0].ID}).find(h.flatItems)
+		h.moveSessionToGroup("")
+		if snoozed(h, repo) {
+			t.Fatal("the group's snooze outlived the checkout moving out of it")
+		}
+	})
+}
+
 // The breadcrumb shortens a long group label; cutting it by bytes split the
 // two-byte "·" a ticket-prefixed label carries into invalid UTF-8.
 func TestBreadcrumbTruncatesGroupLabelByWidth(t *testing.T) {

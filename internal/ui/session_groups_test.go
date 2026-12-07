@@ -470,6 +470,21 @@ func TestScopedSnoozeGoesWithTheCheckoutsLastSession(t *testing.T) {
 	})
 }
 
+// A rebuild before the startup warm-up finishes memoizes a checkout's tracker
+// keys as none. The warm-up finishing must drop that memo, or group headers go
+// without their ticket prefix for the rest of the session.
+func TestTicketWarmUpDropsMemoizedKeys(t *testing.T) {
+	h := adoptTestHome(t)
+	h.sessionGroups = []*session.Group{{ID: "g1"}}
+	h.ticketKeysByRepo = map[string][]string{"/tmp/grp-keys": nil}
+
+	h.Update(ticketsWarmedMsg{})
+
+	if _, cached := h.ticketKeysByRepo["/tmp/grp-keys"]; cached {
+		t.Fatal("keys memoized before the warm-up survived it")
+	}
+}
+
 // The breadcrumb shortens a long group label; cutting it by bytes split the
 // two-byte "·" a ticket-prefixed label carries into invalid UTF-8.
 func TestBreadcrumbTruncatesGroupLabelByWidth(t *testing.T) {

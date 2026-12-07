@@ -901,9 +901,16 @@ func warmTickets() tea.Cmd {
 			debuglog.Logger.Debug("ticket: could not read account at startup",
 				"provider", kind, "error", err)
 		}
-		return nil
+		return ticketsWarmedMsg{}
 	}
 }
+
+// ticketsWarmedMsg says warmTickets has finished. Group labels memoize each
+// checkout's tracker keys (ticketKeysByRepo), and a rebuild that ran before the
+// warm-up memoized none — credentials unread, team memberships unknown — which
+// would otherwise hold for the rest of the session, leaving group headers
+// without their ticket prefix and letting a departing lead freeze that.
+type ticketsWarmedMsg struct{}
 
 // SetProgram wires up the running tea.Program so worker goroutines can
 // push state updates back to Update via h.send. Called once from
@@ -1355,6 +1362,13 @@ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case groupSyncMsg:
 		return h.handleGroupSync(msg)
+
+	case ticketsWarmedMsg:
+		h.ticketKeysByRepo = nil
+		if len(h.sessionGroups) > 0 {
+			h.rebuildFlatItems()
+		}
+		return h, nil
 
 	case externalRemovalsMsg:
 		return h.handleExternalRemovals(msg)

@@ -325,6 +325,26 @@ func cliGroupLabels(groups []*session.Group, rows []*session.SessionRow) map[str
 // `fleet remove` freezes a group label.
 const leadLabelWarmTimeout = 5 * time.Second
 
+// warmWithin runs warm and waits for it at most budget. The tracker warm-ups
+// take a context but their keychain reads don't honour it — they hold the
+// credential lock until the keychain helper's own timeout — so the deadline is
+// enforced here by walking away: the read finishes or dies with the process.
+// What leadLabel reads next (Keys, Available) is lock-free, so a warm-up still
+// running costs the ticket prefix, never a second wait.
+func warmWithin(budget time.Duration, warm func(context.Context)) {
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		warm(ctx)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
 // leadLabel is the label the TUI shows for a group this session leads: its
 // title, led by the ticket its branch carries. Same rule as Home.groupLabel —
 // the TUI reads the branch from its git cache, a one-shot command asks git —
@@ -336,9 +356,7 @@ const leadLabelWarmTimeout = 5 * time.Second
 // Bounded and best effort — a tracker that can't answer costs the prefix, not
 // the removal. Only the lead of a group pays for it.
 func leadLabel(r *session.SessionRow) string {
-	ctx, cancel := context.WithTimeout(context.Background(), leadLabelWarmTimeout)
-	_ = ticketing.WarmAccounts(ctx)
-	cancel()
+	warmWithin(leadLabelWarmTimeout, func(ctx context.Context) { _ = ticketing.WarmAccounts(ctx) })
 	root := session.GetRepoRoot(r.ProjectPath)
 	id := ""
 	if keys := ticketing.Keys(root); len(keys) > 0 {

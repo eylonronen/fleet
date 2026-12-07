@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -8,6 +9,24 @@ import (
 
 	"github.com/brizzai/fleet/internal/session"
 )
+
+// The trackers' keychain reads ignore the context they're handed, so a slow
+// one must not hold `fleet remove` past its budget.
+func TestWarmWithinStopsWaitingAtTheBudget(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	start := time.Now()
+	warmWithin(50*time.Millisecond, func(context.Context) { <-release }) // ignores ctx
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("waited %v for a warm-up that ignores its context; budget was 50ms", took)
+	}
+
+	ran := false
+	warmWithin(time.Second, func(context.Context) { ran = true })
+	if !ran {
+		t.Fatal("a fast warm-up didn't finish before warmWithin returned")
+	}
+}
 
 func TestGroupFlagRules(t *testing.T) {
 	tests := []struct {

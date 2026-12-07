@@ -805,10 +805,10 @@ func renderGroupHeader(item SidebarItem, width int, selected bool) string {
 	if summary != "" {
 		suffixW += 2 + ansi.StringWidth(summary)
 	}
-	maxLabel := width - 6 - len(countStr) - suffixW
-	if maxLabel < 10 {
-		maxLabel = 10
-	}
+	// The floor is small on purpose: the sidebar can be 22 columns wide, and a
+	// floor of 10 there pushed the pills it had just budgeted for back out.
+	// Three cells and an ellipsis still say which group it is next to its pills.
+	maxLabel := max(width-6-len(countStr)-suffixW, 4)
 	label := ansi.Truncate(item.GroupLabel, maxLabel, "…")
 
 	if selected {

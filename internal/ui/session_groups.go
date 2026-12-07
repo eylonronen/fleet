@@ -424,6 +424,17 @@ func (h *Home) collectEmptyGroups() {
 			keep[pd.Row.GroupID] = true
 		}
 	}
+	// A create bound for a group has no row in it yet: a worktree still being
+	// made (its phantom), or a session between dispatch and its save. Taking
+	// the group then would launch that session ungrouped.
+	for _, pw := range h.pendingWorkspaces {
+		if pw != nil && pw.GroupID != "" {
+			keep[pw.GroupID] = true
+		}
+	}
+	for id := range h.startingInGroup {
+		keep[id] = true
+	}
 	gone, err := h.storage.DeleteEmptyGroups(time.Now().Add(-emptyGroupGrace), keep)
 	if err != nil || len(gone) == 0 {
 		return
@@ -432,6 +443,74 @@ func (h *Home) collectEmptyGroups() {
 		h.dropGroup(id)
 	}
 	h.markGroupsChanged()
+}
+
+// forgetScopedState drops the fold and snooze state session group scope kept
+// for checkout repo once a group-scoped delete takes the checkout's rows out of
+// it: the group-scoped twin of forgetCollapse + forgetSnooze, which only clear
+// the top-level keys. Without it a snoozed checkout deleted from a group left
+// its key behind, and the next session that checkout got in that group was
+// born muted. The group's origin row goes too when no other member shares it.
+func (h *Home) forgetScopedState(scope, repo string) {
+	if scope == "" {
+		return
+	}
+	key := scopedKey(scope, repo)
+	h.clearCollapse(key)
+	h.clearGroupSnooze(key)
+	origin := h.originOf(repo)
+	if origin == "" {
+		return
+	}
+	for _, s := range h.groupMembers(scope) {
+		if r := session.GetRepoRoot(s.ProjectPath); r != repo && h.originOf(r) == origin {
+			return
+		}
+	}
+	originKey := scopedKey(scope, OriginExpandKey(origin))
+	h.clearCollapse(originKey)
+	h.clearGroupSnooze(originKey)
+}
+
+// storedGroupID reads session id's group_id as SQLite holds it now, which can
+// be ahead of memory until the next sync sweep. ok is false when the read fails
+// or the row is gone; the caller then keeps what memory says.
+func (h *Home) storedGroupID(id string) (string, bool) {
+	rows, err := h.storage.LoadSessions()
+	if err != nil {
+		return "", false
+	}
+	for _, r := range rows {
+		if r.ID == id {
+			return r.GroupID, true
+		}
+	}
+	return "", false
+}
+
+// holdGroup keeps group alive for a session start in flight (see
+// startingInGroup) and returns it, for the result message to carry back to
+// releaseGroup. A no-op for "".
+func (h *Home) holdGroup(group string) string {
+	if group == "" {
+		return ""
+	}
+	if h.startingInGroup == nil {
+		h.startingInGroup = make(map[string]int)
+	}
+	h.startingInGroup[group]++
+	return group
+}
+
+// releaseGroup ends a holdGroup.
+func (h *Home) releaseGroup(group string) {
+	if group == "" || h.startingInGroup[group] == 0 {
+		return
+	}
+	h.startingInGroup[group]--
+	if h.startingInGroup[group] == 0 {
+		delete(h.startingInGroup, group)
+	}
 }
 
 // rebuildAndFollow rebuilds the sidebar and puts the cursor back on a session
@@ -629,10 +708,13 @@ func (h *Home) confirmDeleteGroup(item SidebarItem) tea.Cmd {
 	if len(destroyDirs) == 0 {
 		return nil
 	}
+	// Same live check as the origin forget: the cached IsDirty can be minutes
+	// old for idle members, and the removal is --force.
 	gen := h.nextHolderScanGen()
-	h.confirmDialog.StartScan(gen, "Checking for running processes…")
+	h.confirmDialog.StartScan(gen, "Checking for running processes and uncommitted changes…")
 	editor := h.cfg.GetEditor()
 	dirs := destroyDirs
+	cachedDirty := dirty
 	return func() tea.Msg {
 		seen := make(map[int]bool)
 		var holders []proc.Holder
@@ -645,7 +727,9 @@ func (h *Home) confirmDeleteGroup(item SidebarItem) tea.Cmd {
 				}
 			}
 		}
-		return worktreeHoldersScannedMsg{gen: gen, holders: holders}
+		liveDirty, failed := countDirty(dirs)
+		return worktreeHoldersScannedMsg{gen: gen, holders: holders,
+			dirtyPrefix: dirtyScanPrefix(liveDirty, failed, cachedDirty, len(dirs))}
 	}
 }
 

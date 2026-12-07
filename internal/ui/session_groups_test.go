@@ -1,10 +1,14 @@
 package ui
 
 import (
+	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/brizzai/fleet/internal/session"
 	"github.com/charmbracelet/x/ansi"
@@ -308,6 +312,45 @@ func TestHeaderDeleteKeepsACheckoutAnotherScopeIsCreatingFrom(t *testing.T) {
 	}
 }
 
+// The group delete force-removes its worktrees, and the cached dirty flag can be
+// minutes old for an idle member — so, like the origin forget, its async scan
+// must run a live `git status` and warn about what the cache missed.
+func TestGroupDeleteScanChecksForUncommittedChangesLive(t *testing.T) {
+	h := adoptTestHome(t)
+	g := &session.Group{ID: "g1", CreatedAt: time.Now()}
+	if err := h.storage.CreateGroup(g); err != nil {
+		t.Fatal(err)
+	}
+	h.sessionGroups = []*session.Group{g}
+
+	dir := t.TempDir()
+	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "edit.txt"), []byte("unsaved work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := groupedSession(t, "member", dir, "g1")
+	h.sessions = []*session.Session{s}
+	h.rebuildSessionMap()
+	repo := session.GetRepoRoot(dir)
+	// Removal goes ahead for a checkout flagged as a failed removal, which
+	// stands in for "a worktree" without building a linked worktree here.
+	h.failedWorktreeRemovals[repo] = true
+
+	cmd := h.confirmDeleteGroup(SidebarItem{IsGroupHeader: true, GroupID: "g1", GroupLabel: "work"})
+	if cmd == nil {
+		t.Fatal("no scan started for a group that removes a worktree")
+	}
+	msg, ok := cmd().(worktreeHoldersScannedMsg)
+	if !ok {
+		t.Fatalf("scan returned %T", cmd())
+	}
+	if !strings.Contains(msg.dirtyPrefix, "Uncommitted changes") {
+		t.Fatalf("live dirty check missing from the scan: %q", msg.dirtyPrefix)
+	}
+}
+
 func TestEmptyGroupSurvivesItsUndoWindow(t *testing.T) {
 	h := adoptTestHome(t)
 	g := &session.Group{ID: "g1", CreatedAt: time.Now().Add(-time.Hour)}
@@ -338,6 +381,164 @@ func TestEmptyGroupSurvivesItsUndoWindow(t *testing.T) {
 	h.collectEmptyGroups()
 	if h.groupByID("g1") != nil {
 		t.Fatal("empty group outlived its last member")
+	}
+}
+
+// A group-scoped delete takes the checkout's rows out of the group, so the
+// snooze the group kept for that checkout must go too — not linger to mute
+// the next session it gets there. The top-level row's own snooze is untouched.
+func TestGroupScopedDeleteForgetsItsScopedSnooze(t *testing.T) {
+	h := adoptTestHome(t)
+	g := &session.Group{ID: "g1", CreatedAt: time.Now()}
+	if err := h.storage.CreateGroup(g); err != nil {
+		t.Fatal(err)
+	}
+	h.sessionGroups = []*session.Group{g}
+	grouped := groupedSession(t, "grouped", "/tmp/grp-snooze", "g1")
+	if err := h.storage.SaveSession(grouped.ToRow()); err != nil {
+		t.Fatal(err)
+	}
+	h.sessions = []*session.Session{grouped}
+	h.rebuildSessionMap()
+	repo := session.GetRepoRoot(grouped.ProjectPath)
+	until := time.Now().Add(time.Hour)
+	h.groupSnooze[scopedKey("g1", repo)] = until
+	h.groupSnooze[repo] = until
+
+	h.deferDeleteRepo(repoDeleteMsg{repoPath: repo, scope: "g1"})
+
+	if _, ok := h.groupSnooze[scopedKey("g1", repo)]; ok {
+		t.Fatal("the group's snooze for the deleted checkout outlived it")
+	}
+	if _, ok := h.groupSnooze[repo]; !ok {
+		t.Fatal("a group-scoped delete cleared the top-level row's snooze")
+	}
+}
+
+// The breadcrumb shortens a long group label; cutting it by bytes split the
+// two-byte "·" a ticket-prefixed label carries into invalid UTF-8.
+func TestBreadcrumbTruncatesGroupLabelByWidth(t *testing.T) {
+	h := adoptTestHome(t)
+	label := strings.Repeat("a", 27) + " · " + "investigation" // "·" is bytes 28-29: a cut at 29 splits it
+	h.flatItems = []SidebarItem{{IsGroupHeader: true, GroupID: "g1", GroupLabel: label}}
+	h.cursor = 0
+	out := ansi.Strip(h.cursorBreadcrumb(nil))
+	if !utf8.ValidString(out) {
+		t.Fatalf("breadcrumb is not valid UTF-8: %q", out)
+	}
+	if !strings.Contains(out, "…") {
+		t.Fatalf("long group label not shortened: %q", out)
+	}
+}
+
+// Another process can move a session this TUI holds into a group (a child
+// launch moves its parent), and memory hears of it only on the next sync. A
+// delete in that gap must not undo into the old membership.
+func TestUndoRestoresTheStoredGroup(t *testing.T) {
+	h := adoptTestHome(t)
+	g := &session.Group{ID: "g1", CreatedAt: time.Now()}
+	if err := h.storage.CreateGroup(g); err != nil {
+		t.Fatal(err)
+	}
+	h.sessionGroups = []*session.Group{g}
+	parent := session.NewSession("parent", "/tmp/grp-undo-stale")
+	h.sessions = []*session.Session{parent}
+	h.rebuildSessionMap()
+	// What the child's launch wrote; memory still says ungrouped.
+	stored := parent.ToRow()
+	stored.GroupID = "g1"
+	if err := h.storage.SaveSession(stored); err != nil {
+		t.Fatal(err)
+	}
+
+	h.deferDelete(sessionDeleteMsg{id: parent.ID})
+	h.undoDelete()
+
+	if got, ok := h.storedGroupID(parent.ID); !ok || got != "g1" {
+		t.Fatalf("undo restored group %q (found=%v), want g1", got, ok)
+	}
+}
+
+// The destroy is decided when the delete is queued, five seconds before it
+// runs. A checkout something still uses by then stays on disk: a session row
+// another fleet process wrote that this TUI hasn't adopted, or a worktree
+// creation running from it.
+func TestDeferredDestroyRechecksTheCheckout(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(h *Home, dir string)
+	}{
+		{"an unadopted session row", func(h *Home, dir string) { storeSession(t, h, "cli child", dir) }},
+		{"a worktree creation from it", func(h *Home, dir string) {
+			h.pendingWorkspaces = []*PendingWorkspace{{ID: "pending-1", Name: "feat", RepoPath: session.GetRepoRoot(dir)}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := adoptTestHome(t)
+			dir := t.TempDir()
+			repo := session.GetRepoRoot(dir)
+			tc.setup(h, dir)
+			pd := PendingDelete{
+				Nonce:         "n1",
+				Session:       session.NewSession("deleted", dir),
+				RepoPath:      repo,
+				DestroyWS:     true,
+				WorkspaceName: filepath.Base(dir),
+			}
+			h.pendingDeletes = []PendingDelete{pd}
+
+			_, cmd := h.handlePendingDeleteExpire(pendingDeleteExpireMsg{nonce: "n1"})
+			if cmd == nil {
+				t.Fatal("no cleanup scheduled")
+			}
+			done, ok := cmd().(deleteCleanupDoneMsg)
+			if !ok {
+				t.Fatalf("cleanup returned %T", cmd())
+			}
+			if done.destroyAttempted {
+				t.Fatal("removed a checkout that is still in use")
+			}
+			if _, err := os.Stat(dir); err != nil {
+				t.Fatalf("checkout gone: %v", err)
+			}
+		})
+	}
+}
+
+// A create bound for a group has no row in it until it saves one: the
+// collector must leave the group alone while the worktree is being made and
+// while the session is starting, or that session launches ungrouped.
+func TestEmptyGroupSurvivesACreateInFlight(t *testing.T) {
+	h := adoptTestHome(t)
+	g := &session.Group{ID: "g1", CreatedAt: time.Now().Add(-time.Hour)}
+	if err := h.storage.CreateGroup(g); err != nil {
+		t.Fatal(err)
+	}
+	h.sessionGroups = []*session.Group{g}
+
+	// The worktree is still being created.
+	h.pendingWorkspaces = []*PendingWorkspace{{ID: "pending-1", Name: "feat", RepoPath: "/tmp/grp-inflight", GroupID: "g1"}}
+	h.collectEmptyGroups()
+	if h.groupByID("g1") == nil {
+		t.Fatal("group collected under its Creating… phantom")
+	}
+	h.pendingWorkspaces = nil
+
+	// The session is starting: dispatched, not yet saved. The command is
+	// built but never run, so no tmux session is made.
+	if cmd := h.startSessionCmd(sessionCreateMsg{title: "feat", path: "/tmp/grp-inflight", group: "g1", groupSet: true}); cmd == nil {
+		t.Fatal("no start command")
+	}
+	h.collectEmptyGroups()
+	if h.groupByID("g1") == nil {
+		t.Fatal("group collected while a session bound for it was starting")
+	}
+
+	// The start fails: the hold ends with it, and the empty group goes.
+	h.handleSessionCreateResult(sessionCreateResultMsg{err: errors.New("tmux refused"), group: "g1"})
+	h.collectEmptyGroups()
+	if h.groupByID("g1") != nil {
+		t.Fatal("empty group outlived the failed start that held it")
 	}
 }
 
@@ -484,7 +685,8 @@ func TestGroupHeaderLabelLeavesRoomForPillsAndSnooze(t *testing.T) {
 			GroupSnooze: time.Now().Add(2 * time.Hour)},
 	}
 	for name, item := range items {
-		for _, w := range []int{32, 40, 64} {
+		// 22 is the narrowest the sidebar gets.
+		for _, w := range []int{22, 26, 32, 40, 64} {
 			for _, selected := range []bool{false, true} {
 				line := ansi.Strip(renderGroupHeader(item, w, selected))
 				if got := ansi.StringWidth(line); got > w {

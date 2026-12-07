@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/brizzai/fleet/internal/analytics"
@@ -319,11 +321,24 @@ func cliGroupLabels(groups []*session.Group, rows []*session.SessionRow) map[str
 	return out
 }
 
+// leadLabelWarmTimeout bounds the tracker warm-up leadLabel does before
+// `fleet remove` freezes a group label.
+const leadLabelWarmTimeout = 5 * time.Second
+
 // leadLabel is the label the TUI shows for a group this session leads: its
 // title, led by the ticket its branch carries. Same rule as Home.groupLabel —
 // the TUI reads the branch from its git cache, a one-shot command asks git —
 // so freezing it on removal keeps the "BRZ-12 · " the user was looking at.
+//
+// A one-shot process has read no keychain yet, so every tracker would report
+// itself unavailable, and Linear's default keys (the user's own teams) come
+// from an account reading: warm both first, as `fleet worktree --ticket` does.
+// Bounded and best effort — a tracker that can't answer costs the prefix, not
+// the removal. Only the lead of a group pays for it.
 func leadLabel(r *session.SessionRow) string {
+	ctx, cancel := context.WithTimeout(context.Background(), leadLabelWarmTimeout)
+	_ = ticketing.WarmAccounts(ctx)
+	cancel()
 	root := session.GetRepoRoot(r.ProjectPath)
 	id := ""
 	if keys := ticketing.Keys(root); len(keys) > 0 {
@@ -370,10 +385,15 @@ func runRemove(selector string) {
 	// A group this session led keeps the label it was showing rather than
 	// renaming itself after whichever member survives.
 	if groups, err := storage.LoadGroups(); err == nil {
+		label := ""
 		for _, g := range groups {
-			if g.LeadSessionID == match.ID {
-				_ = storage.RetireGroupLead(g.ID, leadLabel(match))
+			if g.LeadSessionID != match.ID {
+				continue
 			}
+			if label == "" {
+				label = leadLabel(match)
+			}
+			_ = storage.RetireGroupLead(g.ID, label)
 		}
 	}
 

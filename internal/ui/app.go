@@ -22,6 +22,8 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+
 	"github.com/brizzai/fleet/internal/agent"
 	"github.com/brizzai/fleet/internal/analytics"
 	"github.com/brizzai/fleet/internal/chrome"
@@ -143,6 +145,9 @@ type (
 	sessionCreateResultMsg     struct {
 		session *session.Session
 		err     error
+		// group is the session group this start held open (holdGroup), set on
+		// failure too so the result handler always releases it.
+		group string
 	}
 	previewMsg struct {
 		sessionID string
@@ -408,6 +413,10 @@ type Home struct {
 	// the keypress, because a worktree create finishes long after the cursor
 	// has moved on. "" = top level.
 	createGroup string
+	// startingInGroup counts session starts in flight per group: between
+	// dispatch and the result handler's SaveSession no row references the
+	// group, so collectEmptyGroups must leave it alone (holdGroup).
+	startingInGroup map[string]int
 	// ticketKeysByRepo memoizes ticketing.Keys per checkout for group labels,
 	// which are resolved on every rebuild (Update goroutine) and would
 	// otherwise re-read .fleet.json each time.
@@ -1282,6 +1291,7 @@ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if h.groupByID(msg.group) != nil {
 			s.SetGroupID(msg.group)
 		}
+		heldGroup := h.holdGroup(s.GroupID())
 		// Inherit rather than re-pick: the fork resumes the parent's
 		// conversation, so it has to authenticate as the account that
 		// conversation belongs to. A fork whose account was chosen afresh would
@@ -1327,14 +1337,14 @@ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// already have the transcript in place.
 			if sourcePath != "" && sourcePath != destPath {
 				if err := session.CopyClaudeForkTranscript(parentSessionID, sourcePath, destPath); err != nil {
-					return sessionCreateResultMsg{err: fmt.Errorf("stage parent transcript: %w", err)}
+					return sessionCreateResultMsg{err: fmt.Errorf("stage parent transcript: %w", err), group: heldGroup}
 				}
 			}
 			seedDirTrust(ag, destPath)
 			if err := s.Start(); err != nil {
-				return sessionCreateResultMsg{err: err}
+				return sessionCreateResultMsg{err: err, group: heldGroup}
 			}
-			return sessionCreateResultMsg{session: s}
+			return sessionCreateResultMsg{session: s, group: heldGroup}
 		}
 
 	case sessionCreateResultMsg:
@@ -4455,6 +4465,7 @@ func (h *Home) startSessionCmd(msg sessionCreateMsg) tea.Cmd {
 	s.Agent = msg.agent
 	s.Account = msg.account
 	s.SetGroupID(msg.group)
+	heldGroup := h.holdGroup(msg.group)
 	if msg.resumeClaudeID != "" {
 		s.ClaudeSessionID = msg.resumeClaudeID
 	}
@@ -4466,9 +4477,9 @@ func (h *Home) startSessionCmd(msg sessionCreateMsg) tea.Cmd {
 		if err := s.Start(); err != nil {
 			debuglog.Logger.Error("session Start() failed", "title", msg.title, "path", msg.path, "err", err)
 			analytics.Track(analytics.EventTmuxCommandFailure, map[string]interface{}{"command": "new_session"})
-			return sessionCreateResultMsg{err: err}
+			return sessionCreateResultMsg{err: err, group: heldGroup}
 		}
-		return sessionCreateResultMsg{session: s}
+		return sessionCreateResultMsg{session: s, group: heldGroup}
 	}
 }
 
@@ -4519,6 +4530,9 @@ func (h *Home) launchLaunchpadSet(items []discovery.Recent) tea.Cmd {
 }
 
 func (h *Home) handleSessionCreateResult(msg sessionCreateResultMsg) (tea.Model, tea.Cmd) {
+	// Released before the row is saved below; nothing else runs on this
+	// goroutine in between, so the collector never sees the gap.
+	h.releaseGroup(msg.group)
 	if msg.err != nil {
 		h.setError("session_start_failed", fmt.Errorf("failed to start session: %w", msg.err))
 		return h, nil
@@ -5327,6 +5341,9 @@ func (h *Home) deferDeleteRepo(msg repoDeleteMsg) (tea.Model, tea.Cmd) {
 	// the long-standing rule holds — forgetting a repo unpins it — as long as
 	// no grouped session still lives there.
 	unpin := outside == 0 && (msg.scope == "" || msg.destroyWorkspace)
+	// The checkout's rows leave the group whether or not it is unpinned, so
+	// the fold and snooze state the group kept for it goes with them.
+	h.forgetScopedState(msg.scope, msg.repoPath)
 
 	// Remove the worktree's shells up front so their tmux sessions (and the dev
 	// servers they host) don't pin the dir against `git worktree remove`. Only
@@ -5350,7 +5367,13 @@ func (h *Home) deferDeleteRepo(msg repoDeleteMsg) (tea.Model, tea.Cmd) {
 			repoPath := msg.repoPath
 			name := filepath.Base(repoPath)
 			editor := h.cfg.GetEditor()
+			storage := h.storage
 			destroyCmd := func() tea.Msg {
+				// Memory said nothing here uses it; SQLite may know of a session
+				// another fleet process made that this TUI hasn't adopted yet.
+				if checkoutUsedByStoredSession(storage, repoPath) {
+					return deleteCleanupDoneMsg{repoPath: repoPath, workspaceName: name}
+				}
 				remaining, err := destroyWorktree(repoPath, name, editor, 2*time.Second)
 				return deleteCleanupDoneMsg{
 					workspaceErr:     err,
@@ -6862,6 +6885,14 @@ func (h *Home) deferDelete(msg sessionDeleteMsg) (tea.Model, tea.Cmd) {
 	// Snapshot DB row before deleting.
 	row := s.ToRow()
 	repoPath := session.GetRepoRoot(s.ProjectPath)
+	// Group membership is the one field another process rewrites on a row this
+	// TUI holds (a child launch moves its parent into a new group), and memory
+	// learns of it only on the next sync sweep. Undo restores this snapshot, so
+	// take the stored value: memory's would quietly regroup the session.
+	if stored, ok := h.storedGroupID(s.ID); ok && stored != row.GroupID {
+		row.GroupID = stored
+		s.SetGroupID(stored)
+	}
 
 	// A group this session led keeps the label it is showing now, rather than
 	// falling back to "group · N sessions" once its lead is gone.
@@ -6995,7 +7026,55 @@ func (h *Home) handlePendingDeleteExpire(msg pendingDeleteExpireMsg) (tea.Model,
 		}
 	}
 
+	// The destroy was decided when the delete was queued; the undo window has
+	// passed since. Anything now using the checkout keeps it on disk.
+	if pd.DestroyWS && h.checkoutUsedInMemory(pd.RepoPath) {
+		pd.DestroyWS = false
+	}
 	return h, h.finalizeDelete(pd)
+}
+
+// checkoutUsedInMemory reports whether a session this TUI holds lives in
+// checkout repo, or a worktree creation is running from it. The sessions being
+// deleted are already out of h.sessions, so a hit is one the delete didn't
+// reach — restored with u, or started in the checkout since. Update goroutine.
+func (h *Home) checkoutUsedInMemory(repo string) bool {
+	for _, s := range h.sessions {
+		if session.GetRepoRoot(s.ProjectPath) == repo {
+			return true
+		}
+	}
+	for _, pw := range h.pendingWorkspaces {
+		if pw != nil && pw.RepoPath == repo {
+			return true
+		}
+	}
+	return false
+}
+
+// checkoutUsedByStoredSession reports whether a session row in SQLite still
+// lives in checkout repo. The deleted sessions' rows are gone by now
+// (deferDelete drops them up front), so a hit is a session the delete didn't
+// reach — including one another fleet process created that this TUI hasn't
+// adopted yet, which memory can't see. A failed read answers true: the removal
+// is --force, so not knowing means keeping the directory. Reads SQLite and may
+// ask git for a repo root, so never on the Update goroutine.
+func checkoutUsedByStoredSession(storage *session.StateDB, repo string) bool {
+	if storage == nil {
+		return false
+	}
+	rows, err := storage.LoadSessions()
+	if err != nil {
+		debuglog.Logger.Error("keeping worktree: couldn't read sessions before removal", "repo", repo, "err", err)
+		return true
+	}
+	for _, r := range rows {
+		if session.GetRepoRoot(r.ProjectPath) == repo {
+			debuglog.Logger.Info("keeping worktree: a session still lives in it", "repo", repo, "session", r.ID)
+			return true
+		}
+	}
+	return false
 }
 
 // finalizeDelete schedules cleanup (tmux kill, hook removal, optional
@@ -7006,6 +7085,7 @@ func (h *Home) handlePendingDeleteExpire(msg pendingDeleteExpireMsg) (tea.Model,
 // the entry can be removed from finalizingDeletes.
 func (h *Home) finalizeDelete(pd PendingDelete) tea.Cmd {
 	editor := h.cfg.GetEditor() // capture on the Update loop; the goroutine must not touch h
+	storage := h.storage
 	return func() tea.Msg {
 		debuglog.Logger.Info("finalizing delete", "id", pd.Session.ID, "title", pd.Session.Title)
 
@@ -7021,7 +7101,7 @@ func (h *Home) finalizeDelete(pd PendingDelete) tea.Cmd {
 
 		var workspaceErr error
 		var remaining []string
-		attempted := pd.DestroyWS && pd.WorkspaceName != ""
+		attempted := pd.DestroyWS && pd.WorkspaceName != "" && !checkoutUsedByStoredSession(storage, pd.RepoPath)
 		if attempted {
 			remaining, workspaceErr = destroyWorktree(pd.RepoPath, pd.WorkspaceName, editor, 2*time.Second)
 		}
@@ -7160,7 +7240,8 @@ func (h *Home) finalizeAllPendingDeletes() {
 		if err := os.Remove(filepath.Join(hooks.GetHooksDir(), pd.Session.ID+".json")); err != nil && !os.IsNotExist(err) {
 			debuglog.Logger.Error("failed to remove hook status file on quit", "id", pd.Session.ID, "err", err)
 		}
-		if destroyWorkspace && pd.DestroyWS && pd.WorkspaceName != "" {
+		if destroyWorkspace && pd.DestroyWS && pd.WorkspaceName != "" &&
+			!h.checkoutUsedInMemory(pd.RepoPath) && !checkoutUsedByStoredSession(h.storage, pd.RepoPath) {
 			// Route through destroyWorktree so leftover dev daemons are killed
 			// before removal — grace 0 (immediate SIGKILL) so quit isn't delayed.
 			if _, err := destroyWorktree(pd.RepoPath, pd.WorkspaceName, editor, 0); err != nil {
@@ -8776,9 +8857,9 @@ func (h *Home) cursorBreadcrumb(bg color.Color) string {
 				label = h.groupLabel(g)
 			}
 		}
-		if len(label) > 30 {
-			label = label[:29] + "…"
-		}
+		// By display width, never bytes: a ticket-prefixed label carries "·"
+		// (two bytes), and a byte cut can split it into invalid UTF-8.
+		label = ansi.Truncate(label, 30, "…")
 		parts = append(parts, segStyle.Render(label))
 	}
 	if item.OriginKey != "" {

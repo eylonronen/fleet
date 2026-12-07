@@ -530,10 +530,10 @@ func (d *WorktreeDialog) routeToInput(msg tea.Msg) (*WorktreeDialog, tea.Cmd) {
 	return d, cmd
 }
 
-// View renders the worktree dialog.
 // SetGroupLabel names the session group the next session joins ("" = none).
 func (d *WorktreeDialog) SetGroupLabel(label string) { d.groupLabel = label }
 
+// View renders the worktree dialog.
 func (d *WorktreeDialog) View() string {
 	var b strings.Builder
 
@@ -543,10 +543,7 @@ func (d *WorktreeDialog) View() string {
 		title += " — " + filepath.Base(d.repoPath)
 	}
 	b.WriteString(TitleStyle.Render(title))
-	if d.groupLabel != "" {
-		room := max(d.innerWidth()-ansi.StringWidth(title)-len("  · group: "), 8)
-		b.WriteString(DimStyle.Render("  · group: " + ansi.Truncate(d.groupLabel, room, "…")))
-	}
+	b.WriteString(groupTitleSuffix(title, d.groupLabel, d.innerWidth()))
 	b.WriteString("\n\n")
 
 	if d.loading {

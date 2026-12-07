@@ -798,9 +798,14 @@ func renderGroupHeader(item SidebarItem, width int, selected bool) string {
 	}
 	// A group label is a session title, and titles run long; the origin label
 	// it sits beside is a repo name, which doesn't. Budget the chevron, the
-	// selection padding and the count, and let the pills overflow as the other
-	// headers' do.
-	maxLabel := width - 6 - len(countStr)
+	// selection padding, the count and everything after it: on a collapsed
+	// group the pills are the only sign a member is waiting, and the snooze
+	// suffix carries the countdown, so the label gives way rather than them.
+	suffixW := ansi.StringWidth(snoozeSuffix)
+	if summary != "" {
+		suffixW += 2 + ansi.StringWidth(summary)
+	}
+	maxLabel := width - 6 - len(countStr) - suffixW
 	if maxLabel < 10 {
 		maxLabel = 10
 	}

@@ -268,6 +268,46 @@ func TestHeaderDeleteStaysInItsScope(t *testing.T) {
 	}
 }
 
+// A worktree being created from a checkout uses that directory until `git
+// worktree add` returns. Its phantom renders in the group the new session will
+// join, so a top-level delete of the checkout can't see it and must not remove
+// the directory from under it. A phantom in the delete's own scope is visible
+// under the header, so it doesn't hold the directory (unchanged behaviour).
+func TestHeaderDeleteKeepsACheckoutAnotherScopeIsCreatingFrom(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		phantomIn   string
+		wantDestroy bool
+	}{
+		{"phantom in another group", "g1", false},
+		{"phantom in the same scope", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := adoptTestHome(t)
+			g := &session.Group{ID: "g1", CreatedAt: time.Now()}
+			if err := h.storage.CreateGroup(g); err != nil {
+				t.Fatal(err)
+			}
+			h.sessionGroups = []*session.Group{g}
+
+			loose := session.NewSession("loose", "/tmp/grp-pending")
+			if err := h.storage.SaveSession(loose.ToRow()); err != nil {
+				t.Fatal(err)
+			}
+			h.sessions = []*session.Session{loose}
+			h.rebuildSessionMap()
+			repo := session.GetRepoRoot(loose.ProjectPath)
+			h.pendingWorkspaces = []*PendingWorkspace{{ID: "pending-1", Name: "feat", RepoPath: repo, GroupID: tc.phantomIn}}
+
+			h.deferDeleteRepo(repoDeleteMsg{repoPath: repo, destroyWorkspace: true, scope: ""})
+
+			if len(h.pendingDeletes) != 1 || h.pendingDeletes[0].DestroyWS != tc.wantDestroy {
+				t.Fatalf("pending = %+v, want one delete with DestroyWS=%v", h.pendingDeletes, tc.wantDestroy)
+			}
+		})
+	}
+}
+
 func TestEmptyGroupSurvivesItsUndoWindow(t *testing.T) {
 	h := adoptTestHome(t)
 	g := &session.Group{ID: "g1", CreatedAt: time.Now().Add(-time.Hour)}
@@ -383,31 +423,81 @@ func TestAllExpandKeysReachIntoGroups(t *testing.T) {
 
 // At the narrowest supported layout the `n` dialog's title line, group label
 // included, must stay inside the box rather than wrap past its edge.
-func TestNewSessionDialogGroupLabelFitsNarrowTerminals(t *testing.T) {
-	for _, w := range []int{49, 60, 80, 120} {
-		d := NewNewSessionDialog()
-		d.SetSize(w, 30)
-		d.SetGroupLabel("BRZ-12 · Investigate the flaky login redirect across services")
-		d.Show()
-		for i, line := range strings.Split(d.View(), "\n") {
-			if got := ansi.StringWidth(line); got > w {
-				t.Fatalf("width %d: line %d is %d cells wide: %q", w, i, got, ansi.Strip(line))
+// Both create dialogs name the group on their title line; neither may push
+// that line past the box. At 49 columns the worktree dialog's title alone
+// ("New Worktree — api-server") leaves 3 cells, and a label floored at 8
+// wrapped the line into an unbudgeted extra row.
+func TestCreateDialogGroupLabelFitsNarrowTerminals(t *testing.T) {
+	const label = "BRZ-12 · Investigate the flaky login redirect across services"
+	dialogs := map[string]func(w int) string{
+		"new session": func(w int) string {
+			d := NewNewSessionDialog()
+			d.SetSize(w, 30)
+			d.SetGroupLabel(label)
+			d.Show()
+			return d.View()
+		},
+		"worktree": func(w int) string {
+			d := NewWorktreeDialog()
+			d.SetSize(w, 40)
+			d.Show(nil, nil, nil, "/p/api-server", "origin/master", nil, nil)
+			d.SetGroupLabel(label)
+			return d.View()
+		},
+	}
+	for name, view := range dialogs {
+		for _, w := range []int{49, 60, 80, 120} {
+			out := view(w)
+			for i, line := range strings.Split(out, "\n") {
+				if got := ansi.StringWidth(line); got > w {
+					t.Fatalf("%s, width %d: line %d is %d cells wide: %q", name, w, i, got, ansi.Strip(line))
+				}
+			}
+			// The box wraps rather than overflows, so "fits" means the label is
+			// truncated on the very line that names it: wrapped, its "…" lands
+			// on the line below and this line stops mid-word.
+			var labelLine string
+			for _, line := range strings.Split(ansi.Strip(out), "\n") {
+				if strings.Contains(line, "group: ") {
+					labelLine = strings.TrimRight(strings.TrimRight(line, " "), "│")
+				}
+			}
+			if labelLine == "" {
+				t.Fatalf("%s, width %d: group label not shown", name, w)
+			}
+			if !strings.HasSuffix(strings.TrimSpace(labelLine), "…") {
+				t.Fatalf("%s, width %d: the long group label wrapped instead of truncating: %q", name, w, labelLine)
 			}
 		}
-		// The box wraps rather than overflows, so "fits" means the label is
-		// truncated on the very line that names it: wrapped, its "…" lands on
-		// the line below and this line stops mid-word.
-		var labelLine string
-		for _, line := range strings.Split(ansi.Strip(d.View()), "\n") {
-			if strings.Contains(line, "group: ") {
-				labelLine = strings.TrimRight(strings.TrimRight(line, " "), "│")
+	}
+}
+
+// A group label is a session title and runs long, so it is the part that gives
+// way: on a collapsed group the pills are the only sign a member is waiting,
+// and a snoozed group's countdown is its only deadline.
+func TestGroupHeaderLabelLeavesRoomForPillsAndSnooze(t *testing.T) {
+	long := "BRZ-12 · Investigate the flaky login redirect across all the services"
+	items := map[string]SidebarItem{
+		"pills": {IsGroupHeader: true, GroupLabel: long, SessionCount: 3,
+			StatusCounts: map[session.Status]int{session.StatusError: 1, session.StatusWaiting: 2}},
+		"snoozed": {IsGroupHeader: true, GroupLabel: long, SessionCount: 3,
+			GroupSnooze: time.Now().Add(2 * time.Hour)},
+	}
+	for name, item := range items {
+		for _, w := range []int{32, 40, 64} {
+			for _, selected := range []bool{false, true} {
+				line := ansi.Strip(renderGroupHeader(item, w, selected))
+				if got := ansi.StringWidth(line); got > w {
+					t.Fatalf("%s, width %d, selected=%v: %d cells wide: %q", name, w, selected, got, line)
+				}
+				want := "◐"
+				if name == "snoozed" {
+					want = SnoozeGlyph
+				}
+				if !strings.Contains(line, want) {
+					t.Fatalf("%s, width %d, selected=%v: %q missing from %q", name, w, selected, want, line)
+				}
 			}
-		}
-		if labelLine == "" {
-			t.Fatalf("width %d: group label not shown", w)
-		}
-		if !strings.HasSuffix(strings.TrimSpace(labelLine), "…") {
-			t.Fatalf("width %d: the long group label wrapped instead of truncating: %q", w, labelLine)
 		}
 	}
 }

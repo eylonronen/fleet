@@ -6,6 +6,8 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+
 	"github.com/brizzai/fleet/internal/debuglog"
 	"github.com/brizzai/fleet/internal/git"
 	"github.com/brizzai/fleet/internal/proc"
@@ -20,6 +22,24 @@ import (
 // services, and `fleet wt` puts each child in its parent's group (see
 // resolveLaunchGroup in cmd/fleet). This file is the TUI half: labels, the
 // sync with what other processes wrote, and the group-scoped actions.
+
+// groupTitleSuffix is what a create dialog appends to its title line to name
+// the group the new session joins: "  · group: <label>" when at least 8 cells
+// of the label fit beside the title, else the label on a line of its own
+// (leading newline included). inner is the box's content width. Budgeted
+// against the box rather than a fixed cap: at 49 columns a fixed or
+// floored label pushed the title line past the box edge, and the wrap is an
+// unbudgeted extra row.
+func groupTitleSuffix(title, label string, inner int) string {
+	if label == "" {
+		return ""
+	}
+	const prefix = "  · group: "
+	if room := inner - ansi.StringWidth(title) - ansi.StringWidth(prefix); room >= 8 {
+		return DimStyle.Render(prefix + ansi.Truncate(label, room, "…"))
+	}
+	return "\n" + DimStyle.Render(ansi.Truncate("group: "+label, max(inner, 1), "…"))
+}
 
 // knownGroups is the set of group ids this TUI holds. A session whose stored
 // group id is not in it renders at the top level (sessionGroupOf).
@@ -437,13 +457,29 @@ func (h *Home) sessionsInScope(repo, scope string) []*session.Session {
 	return out
 }
 
-// countSessionsOutsideScope counts the sessions in checkout repo that render
-// somewhere other than scope. Non-zero means the directory is still in use by
-// work a scoped delete doesn't reach, so it must not be removed.
-func (h *Home) countSessionsOutsideScope(repo, scope string) int {
+// countUsesOutsideScope counts what uses checkout repo from somewhere other
+// than scope: sessions that render elsewhere, and in-flight worktree creations
+// running from it whose phantom renders elsewhere. Non-zero means the
+// directory is still in use by work a scoped delete doesn't reach, so it must
+// not be removed. The phantoms matter because a delete can't see them: one
+// bound for group G sits in G's section, and removing the checkout from the
+// top level would pull the directory out from under its `git worktree add`.
+func (h *Home) countUsesOutsideScope(repo, scope string) int {
 	n := 0
 	for _, s := range h.sessions {
 		if session.GetRepoRoot(s.ProjectPath) == repo && h.effectiveGroup(s) != scope {
+			n++
+		}
+	}
+	for _, pw := range h.pendingWorkspaces {
+		if pw == nil || pw.RepoPath != repo {
+			continue
+		}
+		group := pw.GroupID
+		if h.groupByID(group) == nil {
+			group = "" // a dissolved group's phantom renders at the top level
+		}
+		if group != scope {
 			n++
 		}
 	}
@@ -542,7 +578,7 @@ func (h *Home) confirmDeleteGroup(item SidebarItem) tea.Cmd {
 	for _, repo := range checkouts {
 		isWorktree := repoIsWorktreeIn(gitSnap, repo) || h.failedWorktreeRemovals[repo]
 		destroy := removeWorktrees && isWorktree
-		if destroy && h.countSessionsOutsideScope(repo, scope) > 0 {
+		if destroy && h.countUsesOutsideScope(repo, scope) > 0 {
 			destroy = false
 			kept++
 		}

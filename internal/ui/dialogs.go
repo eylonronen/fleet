@@ -12,7 +12,6 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/brizzai/fleet/internal/agent"
 	"github.com/brizzai/fleet/internal/claudeaccount"
-	"github.com/charmbracelet/x/ansi"
 )
 
 // sessionCreateMsg is sent when the user confirms creating a new session.
@@ -316,18 +315,8 @@ func (d *NewSessionDialog) View() string {
 	dialogWidth := d.boxWidth()
 	title := TitleStyle.Render("New Session")
 	b.WriteString(title)
-	if d.groupLabel != "" {
-		// Budgeted against the box, not a fixed cap: at 49 columns the box is
-		// 45 wide and a 30-cell label pushed the title line over the edge.
-		// DialogStyle spends 6 cells (border-inclusive width, padding 2 a side).
-		inner := dialogWidth - 6
-		const prefix = "  · group: "
-		if room := inner - lipgloss.Width(title) - ansi.StringWidth(prefix); room >= 8 {
-			b.WriteString(DimStyle.Render(prefix + ansi.Truncate(d.groupLabel, room, "…")))
-		} else {
-			b.WriteString("\n" + DimStyle.Render(ansi.Truncate("group: "+d.groupLabel, max(inner, 1), "…")))
-		}
-	}
+	// DialogStyle spends 6 cells (border-inclusive width, padding 2 a side).
+	b.WriteString(groupTitleSuffix("New Session", d.groupLabel, dialogWidth-6))
 	b.WriteString("\n\n")
 	b.WriteString(DimStyle.Render("Project directory:"))
 	b.WriteString("\n")

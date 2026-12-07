@@ -4886,7 +4886,7 @@ func (h *Home) confirmDeleteHeader(item SidebarItem) tea.Cmd {
 	repoPath := item.RepoPath
 	scope := item.GroupID
 	count := len(h.sessionsInScope(repoPath, scope))
-	outside := h.countSessionsOutsideScope(repoPath, scope)
+	outside := h.countUsesOutsideScope(repoPath, scope)
 	// A worktree whose removal previously failed leaves an orphaned dir that git
 	// may no longer classify as a worktree; treat it as one so the retry routes
 	// to destroy (not instant-unpin) and actually removes the leftover.
@@ -5042,7 +5042,7 @@ func (h *Home) confirmDeleteOrigin(item SidebarItem) tea.Cmd {
 	for _, repo := range checkouts {
 		isWorktree := repoIsWorktreeIn(gitSnap, repo) || h.failedWorktreeRemovals[repo]
 		destroy := removeWorktrees && isWorktree
-		if destroy && h.countSessionsOutsideScope(repo, scope) > 0 {
+		if destroy && h.countUsesOutsideScope(repo, scope) > 0 {
 			destroy = false // still used by a session this delete doesn't reach
 			keptWorktrees++
 		}
@@ -5318,7 +5318,7 @@ func (h *Home) deferDeleteRepo(msg repoDeleteMsg) (tea.Model, tea.Cmd) {
 	// Re-checked at execution, not trusted from the dialog: a session can join
 	// this checkout from another tree (a `fleet wt` child, a move) while the
 	// confirm is up, and removing the directory would delete its work.
-	outside := h.countSessionsOutsideScope(msg.repoPath, msg.scope)
+	outside := h.countUsesOutsideScope(msg.repoPath, msg.scope)
 	if outside > 0 {
 		msg.destroyWorkspace = false
 	}
@@ -9733,7 +9733,7 @@ func (h *Home) checkoutContextMenu() (string, []ContextMenuItem) {
 	// three-way branch confirmDeleteHeader takes. The title names the same kind,
 	// so the menu can't call a row a repo while offering to remove a worktree.
 	kind, deleteLabel := "repo", "Forget Repo"
-	outside := h.countSessionsOutsideScope(repo, item.GroupID)
+	outside := h.countUsesOutsideScope(repo, item.GroupID)
 	switch {
 	case outside > 0:
 		// Another tree still uses this checkout, so the header's delete only

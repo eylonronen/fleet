@@ -13,6 +13,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -111,7 +112,7 @@ type (
 	}
 	// originDeleteMsg forgets a whole origin group: every checkout under it
 	// (the main repo plus any worktrees) and all their sessions. Each target
-	// carries its own destroy decision, snapshotted at show-time so the ~2s
+	// carries its own destroy decision, snapshotted at show-time so the periodic
 	// gitInfo refresh can't flip a worktree classification between the user
 	// ticking the checkbox and execution.
 	originDeleteMsg struct {
@@ -178,6 +179,12 @@ type (
 		// it is still pinned. nil means the pin table couldn't be read this
 		// sweep, and the handler leaves pins untouched.
 		pinned map[string]bool
+	}
+	// externalRelaunchMsg carries sessions another process relaunched into a
+	// new tmux session (`fleet restart`, `fleet resume`, a `fleet send` wake) or
+	// suspended (`fleet suspend`) since the last sync sweep.
+	externalRelaunchMsg struct {
+		changes []externalRelaunch
 	}
 	openEditorMsg struct{ err error }
 	openPRMsg     struct{ err error }
@@ -457,7 +464,13 @@ type Home struct {
 	// pair, which deadlocked when callers double-locked via rebuildFlatItems.
 	gitInfoCache  atomic.Pointer[map[string]*git.RepoInfo]
 	repoLastHotAt map[string]time.Time // repo root -> last time a session in it was Running (worker-only access)
-	ghAvailable   bool                 // cached gh CLI availability
+	// gitForceNext makes the next gitWorkerCycle refresh every repo regardless
+	// of its cadence. Set by triggerGitRefresh, consumed by the cycle.
+	gitForceNext atomic.Bool
+	// prCacheUnsaved holds repo roots whose PR cache row failed to persist, so
+	// the next refresh retries the write. Written from the fan-out goroutines.
+	prCacheUnsaved sync.Map
+	ghAvailable    bool // cached gh CLI availability
 
 	hookWatcher *hooks.HookWatcher
 
@@ -520,6 +533,12 @@ type Home struct {
 	// mid-session therefore isn't noticed until the next launch — acceptable,
 	// since the tip is tipOnce and retires on its own either way.
 	agentSkillInstalled bool
+	// zellijShiftEnterTip drives the zellij Shift+Enter tip: running inside
+	// zellij, on a tmux where fleet enables extended keys (on 3.5 / 3.6.x it
+	// doesn't, and the binding the tip suggests couldn't work). Sampled once
+	// in NewHome, like agentSkillInstalled; the tmux half is only asked under
+	// zellij, so nobody else pays for it.
+	zellijShiftEnterTip bool
 
 	// macOS TCC: tmux can't read ~/Documents/~/Desktop/~/Downloads once its server
 	// daemonizes. Probed lazily (once per protected root per launch) when a session
@@ -549,6 +568,10 @@ type Home struct {
 	// worktree dialog is being opened for it. Consumed when that dialog shows,
 	// so it can never leak into the next unrelated `w`.
 	pendingTicketID string
+	// pendingTicketProvider is the Kind of the tracker pendingTicketID came
+	// from, consumed with it. It is what lets the dialog resolve a ticket the
+	// repo's own keys don't cover — picking a ticket IS choosing to work on it.
+	pendingTicketProvider string
 	// accountWorkerOnce guards the quota poller — see startAccountWorker.
 	accountWorkerOnce sync.Once
 	// accountLoginCancel stops the in-flight login watcher, if any. Written from
@@ -648,6 +671,9 @@ func NewHome(storage *session.StateDB, cfg *config.Config, version string, ident
 	// cfg.Theme is empty or unknown.
 	ApplyPalette(PaletteByName(cfg.Theme))
 	ApplyDisplayConfig(cfg)
+	// Every worktree provider is resolved from a repo path alone, so the
+	// user-wide placement setting rides package state set once here.
+	workspace.SetGlobalWorktreePath(cfg.WorktreePath)
 
 	h := &Home{
 		storage:                storage,
@@ -661,6 +687,7 @@ func NewHome(storage *session.StateDB, cfg *config.Config, version string, ident
 		tipEpisodeDismissed:    make(map[string]bool),
 		tipVisibleFor:          make(map[string]time.Duration),
 		agentSkillInstalled:    skill.AnyInstalled(),
+		zellijShiftEnterTip:    os.Getenv("ZELLIJ") != "" && tmux.ExtendedKeysUsable(),
 		tccProbed:              make(map[string]bool),
 		tccBlockedRoots:        make(map[string]bool),
 		pinnedRepos:            make(map[string]bool),
@@ -861,15 +888,9 @@ func warmTickets() tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		ticketing.Warm(ctx)
-		for _, p := range ticketing.All() {
-			if !p.Available() {
-				continue
-			}
-			if _, err := p.FetchAccount(ctx); err != nil {
-				debuglog.Logger.Debug("ticket: could not read account at startup",
-					"provider", p.Kind(), "error", err)
-			}
+		for kind, err := range ticketing.WarmAccounts(ctx) {
+			debuglog.Logger.Debug("ticket: could not read account at startup",
+				"provider", kind, "error", err)
 		}
 		return nil
 	}
@@ -1328,6 +1349,9 @@ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case externalRemovalsMsg:
 		return h.handleExternalRemovals(msg)
 
+	case externalRelaunchMsg:
+		return h.handleExternalRelaunches(msg)
+
 	case tccProbeResultMsg:
 		if !msg.determined {
 			// Inconclusive (no server yet / tmux error) — unlatch so a later create
@@ -1585,6 +1609,9 @@ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Re-read the drawer height (clamped) so a change takes effect without a
 		// relaunch; the next render/sync resizes the live stream to match.
 		h.drawerHeight = h.cfg.GetDrawerHeight()
+		// Worktree placement is package state read at provider resolution, so a
+		// change applies to the next worktree without a relaunch.
+		workspace.SetGlobalWorktreePath(h.cfg.WorktreePath)
 		// Display toggles are live, but the density flag changes BuildFlatItems
 		// output (inter-group spacer rows), so rebuild the flattened list.
 		h.rebuildFlatItems()
@@ -1792,8 +1819,16 @@ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if id := h.pendingTicketID; id != "" {
 			// Consumed here and nowhere else, so a ticket picked once cannot
 			// leak into the next unrelated `w`.
-			h.pendingTicketID = ""
-			if cmd := h.worktreeDialog.PrefillTicket(id); cmd != nil {
+			kind := h.pendingTicketProvider
+			h.pendingTicketID, h.pendingTicketProvider = "", ""
+			// Resolved here rather than in the dialog, which acts only on what
+			// it was handed. Nil when the provider is unknown or has since
+			// disconnected; the dialog then falls back to the repo's own keys.
+			var p ticket.Provider
+			if found, ok := ticketing.ByKind(kind); ok && found.Available() {
+				p = found
+			}
+			if cmd := h.worktreeDialog.PrefillTicket(id, p); cmd != nil {
 				return h, cmd
 			}
 		}
@@ -2056,7 +2091,7 @@ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(names) > 0 {
 			line = fmt.Sprintf("Will terminate %d process(es): %s", len(msg.holders), strings.Join(names, ", "))
 		}
-		h.confirmDialog.SetScan(msg.gen, line)
+		h.confirmDialog.SetScan(msg.gen, msg.dirtyPrefix+line)
 		return h, nil
 
 	case previewTickMsg:
@@ -3710,7 +3745,7 @@ func (h *Home) performShutdown() tea.Cmd {
 			"session_count":  sessionCount,
 		})
 		analytics.Distribution(analytics.MetricAppUptimeSeconds, uptime, nil)
-		analytics.EmitSnapshot(h.collectSnapshot())
+		analytics.EmitSnapshot(h.collectSnapshot(), analytics.SnapshotQuit)
 
 		if runningCount > 0 || waitingCount > 0 {
 			analytics.Track(analytics.EventQuitWithRunningSessions, map[string]interface{}{
@@ -3925,7 +3960,8 @@ func (h *Home) markOnboardingSeen() {
 }
 
 // seedDirTrust pre-trusts path for agents that otherwise open on a blocking
-// folder-trust prompt (Codex, Copilot), and makes sure Copilot's hooks exist.
+// folder-trust prompt (Codex, Copilot), and makes sure Copilot's and
+// Antigravity's hooks exist (Antigravity's trust rides its launch instead).
 // File I/O: call it from the launch's tea.Cmd, never the Update loop.
 func seedDirTrust(ag agent.Type, path string) {
 	var err error
@@ -3940,6 +3976,10 @@ func seedDirTrust(ag agent.Type, path string) {
 			debuglog.Logger.Error("copilot hook inject failed", "err", herr)
 		}
 		err = hooks.EnsureCopilotDirTrust(hooks.GetCopilotConfigDir(), path)
+	case agent.Antigravity:
+		// Trust needs no seeding: it rides the launch's --settings. Hooks do,
+		// for the same reason as Copilot's.
+		_, err = hooks.InjectAntigravityHooks(hooks.GetAntigravityConfigDir())
 	}
 	if err != nil {
 		debuglog.Logger.Error("dir trust seeding failed", "agent", ag, "path", path, "err", err)
@@ -3953,7 +3993,7 @@ func (h *Home) handleSessionCreate(msg sessionCreateMsg) (tea.Model, tea.Cmd) {
 		ag = agent.Parse(h.cfg.GetDefaultAgent())
 	}
 	if _, err := exec.LookPath(ag.Binary()); err != nil {
-		h.setError("agent_cli_missing", fmt.Errorf("%s CLI not found: install %s to create sessions", ag.Binary(), ag.DisplayName()))
+		h.setError("agent_cli_missing", errors.New(ag.MissingBinaryMessage()))
 		return h, nil
 	}
 	msg.agent = ag
@@ -4212,7 +4252,7 @@ func (h *Home) healAccountBeforeRelaunch(s *session.Session) bool {
 	}
 	debuglog.Logger.Info("account heal: moved session to a usable account",
 		"id", s.ID, "title", s.Title, "from", s.Account, "to", next, "reason", reason)
-	s.Account = next
+	s.SetAccount(next)
 
 	// Said out loud, not just logged: the session is about to bill a different
 	// subscription than the one the user assigned it, which they must never
@@ -4287,7 +4327,7 @@ func (h *Home) moveSelectedToAccount(email string) tea.Cmd {
 		h.setError("account_move_failed", fmt.Errorf("could not move account: %w", err))
 		return nil
 	}
-	s.Account = email
+	s.SetAccount(email)
 	debuglog.Logger.Info("moved session account",
 		"id", s.ID, "title", s.Title, "from", from, "to", email)
 	h.logAction("move account", fmt.Sprintf("%s → %s", from, h.accountLabel(email)), true)
@@ -4789,6 +4829,54 @@ func (h *Home) confirmDeleteSelected() tea.Cmd {
 type worktreeHoldersScannedMsg struct {
 	gen     int
 	holders []proc.Holder
+	// dirtyPrefix carries an uncommitted-changes warning the scan found live
+	// that the dialog's cached reading missed (dirtyScanPrefix). The git cache
+	// can be minutes old for a repo whose sessions are idle or suspended
+	// (git_cadence.go), and the removal is `git worktree remove --force` — so
+	// the live answer must be able to add the warning the cache left out.
+	dirtyPrefix string
+}
+
+// countDirty runs a live `git status` in each dir and counts the dirty ones
+// and the ones git could not answer for. Never on the Update goroutine: it
+// runs inside the delete dialog's scan tea.Cmd.
+func countDirty(dirs []string) (dirty, failed int) {
+	for _, d := range dirs {
+		isDirty, err := git.UncommittedChanges(d)
+		switch {
+		case err != nil:
+			failed++
+		case isDirty:
+			dirty++
+		}
+	}
+	return dirty, failed
+}
+
+// dirtyScanPrefix is the warning the live dirty check adds to the scan line:
+// changes it found beyond what the cached reading already warned about, and
+// any worktree it could not inspect. The removal is --force, so a check that
+// failed must never read as clean.
+func dirtyScanPrefix(dirty, failed, cachedDirty, scanned int) string {
+	var b strings.Builder
+	if dirty > cachedDirty {
+		if scanned == 1 {
+			b.WriteString("Uncommitted changes will be discarded · ")
+		} else {
+			// The cached count may already be on screen as its own bullet, so
+			// this one names itself as the newer, live reading instead of
+			// contradicting it.
+			fmt.Fprintf(&b, "Live check: %d worktree(s) have uncommitted changes · ", dirty)
+		}
+	}
+	if failed > 0 {
+		if scanned == 1 {
+			b.WriteString("Couldn't check for uncommitted changes · ")
+		} else {
+			fmt.Fprintf(&b, "Couldn't check %d worktree(s) for uncommitted changes · ", failed)
+		}
+	}
+	return b.String()
 }
 
 // confirmDeleteHeader handles `d` pressed on a repo/worktree header. Scope is the
@@ -4810,6 +4898,14 @@ func (h *Home) confirmDeleteHeader(item SidebarItem) tea.Cmd {
 	}
 
 	base := filepath.Base(repoPath)
+	// Read the cached dirty flag once: the warning shown and the baseline the
+	// live scan compares against must be the same reading, or a background
+	// refresh landing in between would let the scan suppress a warning that
+	// was never on screen.
+	cachedDirty := false
+	if info := h.gitInfo()[repoPath]; info != nil && info.IsDirty {
+		cachedDirty = true
+	}
 	var title string
 	var details []string
 	switch {
@@ -4829,11 +4925,11 @@ func (h *Home) confirmDeleteHeader(item SidebarItem) tea.Cmd {
 		return nil
 	case isWorktree && count > 0:
 		title = "Remove Worktree?"
-		details = append([]string{fmt.Sprintf("Deletes %d session(s) + the worktree directory", count)}, h.worktreeDeleteWarnings(repoPath)...)
+		details = append([]string{fmt.Sprintf("Deletes %d session(s) + the worktree directory", count)}, h.worktreeDeleteWarnings(repoPath, cachedDirty)...)
 		details = append(details, "Press u to undo within 5s")
 	case isWorktree: // empty worktree
 		title = "Remove Worktree?"
-		details = append([]string{"Removes the worktree directory"}, h.worktreeDeleteWarnings(repoPath)...)
+		details = append([]string{"Removes the worktree directory"}, h.worktreeDeleteWarnings(repoPath, cachedDirty)...)
 	default: // real repo with sessions
 		title = "Remove repo from fleet?"
 		details = []string{
@@ -4852,11 +4948,17 @@ func (h *Home) confirmDeleteHeader(item SidebarItem) tea.Cmd {
 	// asynchronously; SetScan ignores the result if the prompt has moved on.
 	if isWorktree {
 		gen := h.nextHolderScanGen()
-		h.confirmDialog.StartScan(gen, "Checking for running processes…")
+		h.confirmDialog.StartScan(gen, "Checking for running processes and uncommitted changes…")
 		editor := h.cfg.GetEditor()
+		cachedCount := 0
+		if cachedDirty {
+			cachedCount = 1
+		}
 		return func() tea.Msg {
 			holders, _ := proc.FindHolders(repoPath, []string{editor})
-			return worktreeHoldersScannedMsg{gen: gen, holders: holders}
+			dirty, failed := countDirty([]string{repoPath})
+			return worktreeHoldersScannedMsg{gen: gen, holders: holders,
+				dirtyPrefix: dirtyScanPrefix(dirty, failed, cachedCount, 1)}
 		}
 	}
 	return nil
@@ -4928,7 +5030,7 @@ func (h *Home) confirmDeleteOrigin(item SidebarItem) tea.Cmd {
 		inScope[repo] = true
 	}
 
-	// Snapshot each checkout's destroy decision now, at show-time, so the ~2s
+	// Snapshot each checkout's destroy decision now, at show-time, so the periodic
 	// gitInfo refresh can't flip a worktree classification between the user
 	// ticking the box and execution. destroyDirs (the dirs actually removed) and
 	// the dirty count are derived from the same snapshot the user approves.
@@ -5021,9 +5123,10 @@ func (h *Home) confirmDeleteOrigin(item SidebarItem) tea.Cmd {
 	// isn't double-counted (reuses the worktreeHoldersScannedMsg handler).
 	if len(destroyDirs) > 0 {
 		gen := h.nextHolderScanGen()
-		h.confirmDialog.StartScan(gen, "Checking for running processes…")
+		h.confirmDialog.StartScan(gen, "Checking for running processes and uncommitted changes…")
 		editor := h.cfg.GetEditor()
 		dirs := destroyDirs
+		cachedDirty := dirtyWorktrees
 		return func() tea.Msg {
 			seen := make(map[int]bool)
 			var holders []proc.Holder
@@ -5037,7 +5140,9 @@ func (h *Home) confirmDeleteOrigin(item SidebarItem) tea.Cmd {
 					holders = append(holders, hd)
 				}
 			}
-			return worktreeHoldersScannedMsg{gen: gen, holders: holders}
+			dirty, failed := countDirty(dirs)
+			return worktreeHoldersScannedMsg{gen: gen, holders: holders,
+				dirtyPrefix: dirtyScanPrefix(dirty, failed, cachedDirty, len(dirs))}
 		}
 	}
 	return nil
@@ -5083,9 +5188,11 @@ func (h *Home) nextHolderScanGen() int {
 // worktreeDeleteWarnings returns the instant (cache-backed) pre-flight warnings
 // for removing a worktree: uncommitted changes and still-running sessions. The
 // process-kill warning is filled in asynchronously (see confirmDeleteHeader).
-func (h *Home) worktreeDeleteWarnings(repoPath string) []string {
+// cachedDirty is passed in rather than read here so the caller's live scan
+// compares against exactly the reading this warning showed.
+func (h *Home) worktreeDeleteWarnings(repoPath string, cachedDirty bool) []string {
 	var w []string
-	if info := h.gitInfo()[repoPath]; info != nil && info.IsDirty {
+	if cachedDirty {
 		w = append(w, "Uncommitted changes will be discarded")
 	}
 	active := 0
@@ -5559,6 +5666,12 @@ func (h *Home) maybeRepairClaudeHooks() {
 	if _, err := hooks.RepairCopilotHooks(hooks.GetCopilotConfigDir()); err != nil {
 		debuglog.Logger.Error("copilot hook repair failed", "err", err)
 	}
+	// Not only a moved binary: Antigravity's own /hooks manager erases fleet's
+	// entry whenever the user edits a hook in a session started before fleet
+	// installed it (see RepairAntigravityHooks).
+	if _, err := hooks.RepairAntigravityHooks(hooks.GetAntigravityConfigDir()); err != nil {
+		debuglog.Logger.Error("antigravity hook repair failed", "err", err)
+	}
 }
 
 // adoptSweepInterval throttles the externally-created-session sweep to its own
@@ -5592,9 +5705,23 @@ func (h *Home) maybeSyncExternalSessions(known []*session.Session) {
 	}
 	h.adoptExternalSessions(rows, known)
 	h.sendExternalRemovals(rows, known)
+	h.sendExternalRelaunches(rows, known)
 	// After the adopt send, so a CLI-created child and the group it joined
 	// land in the same pass.
 	h.sendGroupSync(groupGen, rows)
+}
+
+// sendExternalRelaunches reports sessions another process relaunched or
+// suspended. The tmux liveness checks run here, on the worker.
+func (h *Home) sendExternalRelaunches(rows []*session.SessionRow, known []*session.Session) {
+	changes := relaunchedElsewhere(rows, known, func(name string) bool {
+		return tmux.ReconnectSession(name, "", "").Exists()
+	})
+	// Same rendezvous hazard as the adopt send; the next sweep recomputes it.
+	if len(changes) == 0 || h.isAttaching.Load() {
+		return
+	}
+	h.send(externalRelaunchMsg{changes: changes})
 }
 
 // sendExternalRemovals reports what another process took away, every sweep: the
@@ -5697,6 +5824,124 @@ func goneSessions(rows []*session.SessionRow, known []*session.Session, alive fu
 		}
 	}
 	return out
+}
+
+// externalRelaunch is one session whose stored row moved on without this TUI:
+// a new tmux session, or a suspend.
+type externalRelaunch struct {
+	id string
+	// fromTmux is the tmux session memory named when the worker diffed. The
+	// change is stale once memory names another: this TUI relaunched it since.
+	fromTmux        string
+	tmuxSession     string
+	claudeSessionID string
+	suspended       bool
+}
+
+// relaunchedElsewhere returns the known sessions another process relaunched
+// into a new tmux session or suspended.
+//
+// Direction is the whole difficulty: this TUI's own relaunch changes memory
+// first and the row later, so the two disagree for a moment then too. The test
+// that separates them is liveness — another process's relaunch leaves memory
+// pointing at a tmux session that is gone, while the row points at one that is
+// up. This TUI's own relaunch is the reverse: memory points at the live one. A
+// suspend is the same shape: memory's tmux is gone and the row says suspended,
+// whereas this TUI's own suspend marks memory first. A session suspended here
+// and woken elsewhere (`fleet resume`, a `fleet send` wake) is a relaunch like
+// any other — this TUI's own suspend never renames the tmux session, so it
+// can't be mistaken for one.
+func relaunchedElsewhere(rows []*session.SessionRow, known []*session.Session, alive func(tmuxName string) bool) []externalRelaunch {
+	byID := make(map[string]*session.SessionRow, len(rows))
+	for _, r := range rows {
+		byID[r.ID] = r
+	}
+	var out []externalRelaunch
+	for _, s := range known {
+		row := byID[s.ID]
+		// Mid-relaunch here, memory already names a tmux session that isn't up
+		// yet — exactly what another process's work looks like.
+		if row == nil || s.Relaunching() {
+			continue
+		}
+		suspendedHere := s.GetStatus() == session.StatusSuspended
+		switch {
+		case session.Status(row.Status) == session.StatusSuspended:
+			if suspendedHere {
+				continue // already agrees
+			}
+			if !alive(s.TmuxSessionName) {
+				out = append(out, externalRelaunch{id: s.ID, fromTmux: s.TmuxSessionName, suspended: true})
+			}
+		case row.TmuxSession != "" && row.TmuxSession != s.TmuxSessionName:
+			if alive(row.TmuxSession) && !alive(s.TmuxSessionName) {
+				out = append(out, externalRelaunch{
+					id: s.ID, fromTmux: s.TmuxSessionName, tmuxSession: row.TmuxSession, claudeSessionID: row.ClaudeSessionID,
+				})
+			}
+		}
+	}
+	return out
+}
+
+// adoptExternalLaunch checks one session's row for a suspend or relaunch made
+// by another process, and adopts it. Worker goroutine only: it reads SQLite and
+// asks tmux. Returns whether anything was adopted.
+func (h *Home) adoptExternalLaunch(s *session.Session) bool {
+	row, ok, err := h.storage.LoadSessionLaunch(s.ID)
+	if err != nil || !ok {
+		return false
+	}
+	changes := relaunchedElsewhere([]*session.SessionRow{row}, []*session.Session{s}, func(name string) bool {
+		return tmux.ReconnectSession(name, "", "").Exists()
+	})
+	if len(changes) == 0 {
+		return false
+	}
+	applyExternalRelaunch(s, changes[0])
+	return true
+}
+
+// applyExternalRelaunch adopts one change found by relaunchedElsewhere.
+func applyExternalRelaunch(s *session.Session, c externalRelaunch) {
+	if c.suspended {
+		debuglog.Logger.Info("session suspended by another process", "id", s.ID)
+		s.AdoptExternalSuspend()
+		return
+	}
+	debuglog.Logger.Info("session relaunched by another process", "id", s.ID,
+		"old", s.TmuxSessionName, "new", c.tmuxSession)
+	s.AdoptExternalRelaunch(c.tmuxSession, c.claudeSessionID)
+}
+
+// handleExternalRelaunches points sessions at the tmux sessions another process
+// relaunched them into, and marks the ones it suspended.
+func (h *Home) handleExternalRelaunches(msg externalRelaunchMsg) (tea.Model, tea.Cmd) {
+	changed := false
+	for _, c := range msg.changes {
+		s := h.sessionByID[c.id]
+		// Re-checked against memory: the worker diffed a cycle-start snapshot,
+		// and this TUI may have relaunched or suspended the session since. A
+		// relaunch finished here in between leaves memory on a new tmux session;
+		// adopting the stale change would orphan it, and with both tmux sessions
+		// up no later sweep would notice.
+		if s == nil || s.Relaunching() || s.TmuxSessionName != c.fromTmux {
+			continue
+		}
+		if c.suspended && s.GetStatus() == session.StatusSuspended {
+			continue
+		}
+		if !c.suspended && s.TmuxSessionName == c.tmuxSession {
+			continue
+		}
+		applyExternalRelaunch(s, c)
+		changed = true
+	}
+	if !changed {
+		return h, nil
+	}
+	h.rebuildFlatItems()
+	return h, h.fetchPreviewForSelected()
 }
 
 // missingDirs returns the paths that no longer exist on disk. Only a definite
@@ -6395,17 +6640,26 @@ func (h *Home) quickApproveSelected() tea.Cmd {
 	h.markSessionAccessed(s)
 	ts := s.GetTmuxSession()
 	debuglog.Logger.Info("quick approve", "id", s.ID, "title", s.Title)
-	typeY := s.Agent != agent.Copilot
+	typeY := s.Agent != agent.Copilot && s.Agent != agent.Antigravity
+	isAntigravity := s.Agent == agent.Antigravity
 	return func() tea.Msg {
 		// Send "y" then Enter: menu-style prompts ignore "y" and Enter confirms;
 		// (Y/n) and (y/N) prompts accept "y" as approval, Enter submits.
 		// Copilot's menus are numbered with "1. Yes" pre-highlighted, and a typed
 		// letter there can land in the "No, and tell Copilot…" text row — so
-		// Enter alone.
+		// Enter alone. Antigravity's prompts also open on "1. Yes …", but a
+		// subagent's approval is a banner that only Ctrl+K answers, so the pane
+		// decides the key.
 		if typeY {
 			_ = ts.SendKeys("y")
 		}
-		err := ts.SendKeys("Enter")
+		key := "Enter"
+		if isAntigravity {
+			if pane, err := ts.CapturePane(); err == nil {
+				key = session.AntigravityApproveKey(pane)
+			}
+		}
+		err := ts.SendKeys(key)
 		return quickApproveMsg{err: err}
 	}
 }
@@ -7262,9 +7516,25 @@ func (h *Home) syncHookStatuses(sessions []*session.Session, resolveRotation boo
 // that flipped).
 func (h *Home) updateAndPersistStatus(s *session.Session) bool {
 	oldStatus := s.GetStatus()
+	// A session whose tmux vanished may have been suspended or relaunched by
+	// another process (`fleet suspend`, `fleet restart`) rather than have died.
+	// Check its row BEFORE UpdateStatus: that reads a missing tmux session as a
+	// crash and acts on it at once — a crash dump, a session_errored event — and
+	// the persist below would then erase the other process's record of what it
+	// did, within one fast pass and well before the external sweep could see it.
+	// Only on the way into error: a session already there has had its dump.
+	if oldStatus != session.StatusError && oldStatus != session.StatusSuspended &&
+		!s.Relaunching() && !s.IsAlive() && h.adoptExternalLaunch(s) {
+		return true
+	}
 	s.UpdateStatus()
 	newStatus := s.GetStatus()
 	if oldStatus != newStatus {
+		// The same check for a death the liveness probe above didn't see yet: too
+		// late to spare the dump, still in time to spare the row.
+		if newStatus == session.StatusError && h.adoptExternalLaunch(s) {
+			return true
+		}
 		switch newStatus {
 		case session.StatusError:
 			// The same move session_errored reports: not a session already in
@@ -7593,7 +7863,17 @@ drainPriority:
 	// warm caches instead of each shelling out to capture-pane. Sessions the
 	// batch misses (a dead pane aborts the chain) keep a cold cache and fall
 	// back to a live capture inside UpdateStatus.
-	active := fastPassSessions(sessions, processed)
+	//
+	// While attached the fast pass rides the heavy cadence instead (2s, not
+	// 500ms). The sidebar isn't on screen — tea.Exec owns the terminal — and
+	// each pass is a capture-pane of every active pane against the same tmux
+	// server that is relaying the attached session's output. Hook-driven
+	// changes still take the priority path above every cycle, and detach
+	// triggers an immediate full cycle, so nothing on screen is staler.
+	var active []*session.Session
+	if heavy || !h.isAttaching.Load() {
+		active = fastPassSessions(sessions, processed)
+	}
 	h.seedActiveCaptures(active)
 	for _, s := range active {
 		if h.updateAndPersistStatus(s) {
@@ -7634,7 +7914,7 @@ drainPriority:
 	// above — the throttle makes that safe.
 	h.maybeSyncExternalSessions(sessions)
 
-	// 5d. Re-point Claude's and Copilot's hooks if the command they name has been
+	// 5d. Re-point Claude's, Copilot's and Antigravity's hooks if the command they name has been
 	// deleted. Self-throttled; stats a file and may rewrite settings.json, which is why it
 	// lives here rather than on the Update loop.
 	h.maybeRepairClaudeHooks()
@@ -7736,6 +8016,9 @@ func (h *Home) gitWorker() {
 // triggerGitRefresh asks gitWorker for an out-of-band cycle. Non-blocking: the
 // channel is buffered(1), so a pending request coalesces with this one.
 func (h *Home) triggerGitRefresh() {
+	// Set before the send: the cycle the trigger wakes must see it. A trigger
+	// that coalesces with a pending one still leaves the flag set.
+	h.gitForceNext.Store(true)
 	select {
 	case h.gitTrigger <- struct{}{}:
 	default:
@@ -7786,10 +8069,20 @@ func (h *Home) gitWorkerCycle() {
 		}
 	}
 
+	// Only the repos whose cadence is due (see git_cadence.go): every 2s while
+	// a session is active, 30s at rest, 5 min with no live process. An explicit
+	// trigger (detach, checkout, create) forces a full pass.
+	force := h.gitForceNext.Swap(false)
+	samples := make([]repoSample, 0, len(sessions))
+	for _, s := range sessions {
+		samples = append(samples, repoSample{repo: session.GetRepoRoot(s.ProjectPath), status: s.GetStatus()})
+	}
+	repos := gitRefreshTargets(samples, h.gitInfo(), h.repoLastHotAt, now, force)
+
 	// Fan out bounded to 4 concurrent goroutines so subprocess load stays flat.
-	// Branch/dirty lands within the 2s tick; PR refresh respects the per-repo
-	// TTL gate (60s hot / 2 min cold) inside the goroutine.
-	h.refreshAllGitAndPR(h.uniqueRepoPathsFromSessions(sessions), 4, 0, nil)
+	// PR refresh respects the per-repo TTL gate (60s hot / 2 min cold) inside
+	// the goroutine, and can only run for a repo whose git refresh is due.
+	h.refreshAllGitAndPR(repos, 4, 0, nil)
 }
 
 // workerStallThreshold is how long the status worker may go without completing a
@@ -7909,8 +8202,41 @@ func (h *Home) workerHeartbeat() workerHeartbeat {
 	return hb
 }
 
-// refreshTmuxStatusBars re-applies the theme + state pill on every session's
-// tmux chrome whose (status, theme) key has changed since the last refresh.
+// statusBarApplicable reports whether a session has a tmux session to paint.
+// A suspended session's tmux was killed on purpose, and an errored one whose
+// tmux is gone has nothing to paint either; applying to them failed with
+// "exit status 1" for every such session on every launch (20 at once with 16
+// suspended + 4 errored). An unknown cache (worker not caught up) still
+// applies — a failed attempt costs one log line, a skipped one a stale bar.
+func statusBarApplicable(st session.Status, exists, known bool) bool {
+	if st == session.StatusSuspended {
+		return false
+	}
+	return exists || !known
+}
+
+// statusBarKey covers every input to ApplyStatusBar, and nothing else. A
+// branch switch / PR refresh / auto-rename changes DisplayName/Origin/Branch/
+// PRSummary/Path, so those are in it. The session's status is deliberately
+// NOT: no status-bar option renders it, and keying on it re-ran 13 tmux
+// set-options — redrawing the attached client's status line and pane border —
+// on every running/finished flip, mid-stream, for nothing.
+//
+// Two inputs stand in for "this is a new tmux session", the job status used to
+// do by accident. Session.Start paints a plain bar, and the themed one must land
+// after it: panePID changes with every new pane process, and `starting` flips
+// once per launch, so a themed apply that lost the race to Start's plain one is
+// repainted when the session leaves starting — without re-keying on every
+// running/waiting/finished flip after that.
+func statusBarKey(themeKey string, panePID int, starting bool, opts tmux.StatusBarOpts) string {
+	return strings.Join([]string{
+		themeKey, strconv.Itoa(panePID), strconv.FormatBool(starting),
+		opts.DisplayName, opts.Origin, opts.Branch, opts.PRSummary, opts.PRColor, opts.Path,
+	}, "\x00")
+}
+
+// refreshTmuxStatusBars re-applies the theme + session info on every session's
+// tmux chrome whose inputs have changed since the last refresh.
 // Called from the status worker, so map access is single-threaded — no lock.
 func (h *Home) refreshTmuxStatusBars(sessions []*session.Session) {
 	if len(sessions) == 0 {
@@ -7927,17 +8253,15 @@ func (h *Home) refreshTmuxStatusBars(sessions []*session.Session) {
 		if tmuxS == nil {
 			continue
 		}
-		status := s.GetStatus()
+		exists, known := tmuxS.ExistsCached()
+		if !statusBarApplicable(s.GetStatus(), exists, known) {
+			// Forget the key, so the bar is painted afresh once the session is
+			// back (resume / restart create a new tmux session with none).
+			delete(h.lastTmuxStatusBar, s.ID)
+			continue
+		}
 		opts := h.buildTmuxStatusBarOpts(s, gitSnap[session.GetRepoRoot(s.ProjectPath)])
-		// Cache key must cover every input to ApplyStatusBar, not just status
-		// and theme. A branch switch / PR refresh / auto-rename changes
-		// opts.DisplayName/Origin/Branch/PRSummary/Path but leaves status
-		// alone — without those in the key we'd skip the re-apply and the
-		// pane chrome would go stale.
-		key := strings.Join([]string{
-			string(status), themeKey,
-			opts.DisplayName, opts.Origin, opts.Branch, opts.PRSummary, opts.Path,
-		}, "\x00")
+		key := statusBarKey(themeKey, tmux.PanePID(tmuxS.Name), s.GetStatus() == session.StatusStarting, opts)
 		if last, ok := h.lastTmuxStatusBar[s.ID]; ok && last == key {
 			continue
 		}
@@ -7986,26 +8310,6 @@ func (h *Home) buildTmuxStatusBarOpts(s *session.Session, info *git.RepoInfo) tm
 		Path:        shortenPath(s.ProjectPath),
 		DetachHint:  "ctrl+q detach",
 	}
-}
-
-// PR-refresh TTL constants. Hot repos refresh fast so an actively-used
-// branch's badge stays responsive; cold repos refresh slowly so a 24-repo
-// fleet doesn't burn through the gh rate limit.
-const (
-	prTTLHot         = 60 * time.Second
-	prTTLCold        = 2 * time.Minute
-	prHotnessWindow  = 15 * time.Minute
-	prRateLimitedFor = 5 * time.Minute
-)
-
-// repoTTLFor returns the per-repo PR refresh TTL. A repo is hot if any of
-// its sessions was Running within `prHotnessWindow`; cold otherwise.
-// repoLastHotAt is worker-only state — no synchronization required.
-func (h *Home) repoTTLFor(repo string, now time.Time) time.Duration {
-	if t, ok := h.repoLastHotAt[repo]; ok && now.Sub(t) < prHotnessWindow {
-		return prTTLHot
-	}
-	return prTTLCold
 }
 
 // refreshAllGitAndPR runs the per-repo git+PR refresh across `repos` with
@@ -8066,6 +8370,7 @@ func (h *Home) refreshAllGitAndPR(repos []string, maxParallel int, deadline time
 						debuglog.Logger.Error("bootstrap: panic in repo goroutine", "repo", r, "panic", fmt.Sprintf("%v", pErr), "stack", string(debug.Stack()))
 					}
 				}()
+				prev := h.gitInfo()[r]
 				info := git.RefreshGitInfo(r)
 
 				// Carry PR + last-refresh stamp forward from the cache, but
@@ -8081,10 +8386,10 @@ func (h *Home) refreshAllGitAndPR(repos []string, maxParallel int, deadline time
 				// limit the moment we fan out across all repos in parallel.
 				// Carry-forward PR data is now a lock-free atomic load —
 				// h.gitInfo() returns an immutable map snapshot.
-				if old, ok := h.gitInfo()[r]; ok && old != nil && old.Branch == info.Branch {
-					info.PR = old.PR
-					info.LastPRRefresh = old.LastPRRefresh
-					info.PRRateLimitedAt = old.PRRateLimitedAt
+				if prev != nil && prev.Branch == info.Branch {
+					info.PR = prev.PR
+					info.LastPRRefresh = prev.LastPRRefresh
+					info.PRRateLimitedAt = prev.PRRateLimitedAt
 				}
 
 				ttl := repoTTL[r]
@@ -8127,14 +8432,28 @@ func (h *Home) refreshAllGitAndPR(repos []string, maxParallel int, deadline time
 				// on a suspended loop (see below), and a fleet killed during a
 				// long attach would otherwise lose these rows and re-fire gh for
 				// every repo on the next launch.
-				_ = h.storage.SavePRCacheRow(&session.PRCacheRow{
-					RepoPath:        r,
-					Branch:          info.Branch,
-					OriginKey:       info.OriginKey,
-					PR:              info.PR,
-					LastPRRefresh:   info.LastPRRefresh,
-					PRRateLimitedAt: info.PRRateLimitedAt,
-				})
+				//
+				// Only when the row actually changed (prCacheRowChanged): writing
+				// every repo every cycle kept SQLite's one write lock busy.
+				// A failed write is remembered in prCacheUnsaved and retried on
+				// the repo's next refresh: the in-memory cache already holds the
+				// new value, so prCacheRowChanged alone would never see it again.
+				_, unsaved := h.prCacheUnsaved.Load(r)
+				if unsaved || prCacheRowChanged(prev, info) {
+					err := h.storage.SavePRCacheRow(&session.PRCacheRow{
+						RepoPath:        r,
+						Branch:          info.Branch,
+						OriginKey:       info.OriginKey,
+						PR:              info.PR,
+						LastPRRefresh:   info.LastPRRefresh,
+						PRRateLimitedAt: info.PRRateLimitedAt,
+					})
+					if err != nil {
+						h.prCacheUnsaved.Store(r, struct{}{})
+					} else {
+						h.prCacheUnsaved.Delete(r)
+					}
+				}
 
 				// Update still owns the sidebar rebuild. The message carries no
 				// data — the cache write above already published it — so if this
@@ -8213,20 +8532,6 @@ func (h *Home) maybeWarnRateLimited() {
 	}
 	h.lastRateLimitWarn = now
 	debuglog.Logger.Warn("gh rate-limited — PR badges paused; resets hourly. Run: gh api rate_limit --jq .resources.graphql")
-}
-
-// uniqueRepoPathsFromSessions returns distinct repo root paths from the given sessions.
-func (h *Home) uniqueRepoPathsFromSessions(sessions []*session.Session) []string {
-	seen := make(map[string]bool)
-	var repos []string
-	for _, s := range sessions {
-		root := session.GetRepoRoot(s.ProjectPath)
-		if !seen[root] {
-			seen[root] = true
-			repos = append(repos, root)
-		}
-	}
-	return repos
 }
 
 func (h *Home) resolveCurrentRepo() string {
@@ -8328,6 +8633,9 @@ func (h *Home) fetchWorkspaceListForRepo(repoPath string) tea.Cmd {
 		var branches []git.BranchInfo
 		if !provider.IsCustom() {
 			repoPath = git.GetMainWorktreePath(repoPath)
+			// Placement too: the provider was resolved from the selected
+			// checkout, but .fleet.local.json usually lives only in the main one.
+			provider = workspace.ProviderPlacedFrom(provider, repoPath)
 			// The normalized main-clone path may not be a tracked gitInfoCache key
 			// (origin with only a worktree tracked), which would misgroup the
 			// Creating… phantom under a spurious local:<dir> header. Resolve the
@@ -9032,6 +9340,13 @@ func (h *Home) loadSessions() tea.Msg {
 		}
 		go diagnostics.WarmCopilotVersion() // for bug reports; slow on first run
 	}
+	// Antigravity hooks, same gating — never create ~/.gemini for users without it.
+	if _, err := exec.LookPath(agent.Antigravity.Binary()); err == nil {
+		if _, err := hooks.InjectAntigravityHooks(hooks.GetAntigravityConfigDir()); err != nil {
+			debuglog.Logger.Error("antigravity hook inject failed", "err", err)
+		}
+		go diagnostics.WarmAntigravityVersion() // for bug reports
+	}
 	// Route tmux copy-mode selections to the system clipboard (pbcopy on
 	// macOS; wl-copy/xclip/xsel on Linux), so drag/click-to-copy works on
 	// terminals that block OSC 52 (iTerm2 default) or don't support it (Apple
@@ -9044,16 +9359,19 @@ func (h *Home) loadSessions() tea.Msg {
 	// covers fresh installs once a server exists. Sessions already running when
 	// this flips may need a restart before it takes.
 	tmux.EnsureExtendedKeys()
+	// Let agents' OSC 8 links through to the outer terminal (Cmd+click).
+	// Same split as above: here for existing servers, Start for fresh ones.
+	tmux.EnsureHyperlinks()
 	chrome.InstallNativeMessagingHost()
 	ghAvailable := github.IsGHAvailable()
 
 	// Check the default agent's CLI — `a` launches it — not Claude's, or a
-	// Copilot-, Codex- or OpenCode-only user is told on every launch that they
+	// Copilot-, Codex-, OpenCode- or Antigravity-only user is told on every launch that they
 	// can't create sessions.
 	var warning string
 	def := agent.Parse(h.cfg.GetDefaultAgent())
 	if _, err := exec.LookPath(def.Binary()); err != nil {
-		warning = fmt.Sprintf("%s CLI not found: install %s to create sessions", def.Binary(), def.DisplayName())
+		warning = def.MissingBinaryMessage()
 	}
 
 	// Load persisted PR cache. A failure here is non-fatal — the bootstrap

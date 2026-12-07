@@ -56,6 +56,7 @@ const (
 	// Only the Go identifier changed.
 	tipConnectTicketsID = "connect_linear"
 	tipHooksRepairedID  = "hooks_repaired"
+	tipZellijShiftEnter = "zellij_shift_enter"
 
 	reloadFailedThreshold = 4
 	cmdPaletteMinSessions = 3
@@ -125,6 +126,23 @@ var tipRegistry = []Tip{
 		},
 	},
 	{
+		// Under zellij, Shift+Enter reaches an agent as a plain Enter and sends
+		// the message. tmux asks the outer terminal for xterm's modifyOtherKeys
+		// to tell the two apart, and inside zellij the outer terminal is zellij,
+		// which doesn't provide it — so nothing fleet sets on the tmux side can
+		// fix it. The fix is one binding in zellij's own config, and without
+		// this tip the symptom points at fleet or Claude rather than at it.
+		ID:       tipZellijShiftEnter,
+		Policy:   tipOnce,
+		Priority: 12,
+		active:   func(h *Home) bool { return h.zellijShiftEnterTip && len(h.sessions) >= 1 },
+		text: func(h *Home) string {
+			return "Running inside zellij: Shift+Enter reaches agents as a plain Enter (zellij doesn't pass " +
+				"modifyOtherKeys through). Bind Shift+Enter in your zellij config to send `ESC [13;2u` for newlines " +
+				"(your terminal must send Shift+Enter distinctly)."
+		},
+	},
+	{
 		// The skill is opt-in and installed from a shell, so nothing in the app
 		// would otherwise reveal it exists. Gated on having a session, so a
 		// first-launch empty screen doesn't lead with it.
@@ -133,7 +151,7 @@ var tipRegistry = []Tip{
 		Priority: 9, // between the palette (10) and drawer (8) tips
 		active:   func(h *Home) bool { return !h.agentSkillInstalled && len(h.sessions) >= 1 },
 		text: func(h *Home) string {
-			return "Tip: run `fleet skill install` in a terminal — it teaches Claude Code, Codex, Copilot and Cursor " +
+			return "Tip: run `fleet skill install` in a terminal — it teaches Claude Code, Codex, Copilot, Antigravity and Cursor " +
 				"to drive fleet themselves, so an agent can spin up a worktree session or message another one."
 		},
 	},

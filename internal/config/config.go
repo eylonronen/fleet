@@ -12,6 +12,7 @@ import (
 	"github.com/brizzai/fleet/internal/agent"
 	"github.com/brizzai/fleet/internal/claudeaccount"
 	"github.com/brizzai/fleet/internal/debuglog"
+	"github.com/brizzai/fleet/internal/envflag"
 )
 
 // Telemetry modes. Full sends usage events tagged with the user's git
@@ -56,13 +57,18 @@ const (
 
 // Config holds user-configurable settings.
 type Config struct {
-	TickIntervalSec      int    `json:"tick_interval_sec,omitempty"`
-	DefaultProjectPath   string `json:"default_project_path,omitempty"`
-	Editor               string `json:"editor,omitempty"`
-	Theme                string `json:"theme,omitempty"`
-	AutoNameSessions     *bool  `json:"auto_name_sessions,omitempty"`
-	AutoUpdate           *bool  `json:"auto_update,omitempty"`
-	CopyClaudeSettings   *bool  `json:"copy_claude_settings,omitempty"`
+	TickIntervalSec    int    `json:"tick_interval_sec,omitempty"`
+	DefaultProjectPath string `json:"default_project_path,omitempty"`
+	Editor             string `json:"editor,omitempty"`
+	Theme              string `json:"theme,omitempty"`
+	AutoNameSessions   *bool  `json:"auto_name_sessions,omitempty"`
+	AutoUpdate         *bool  `json:"auto_update,omitempty"`
+	CopyClaudeSettings *bool  `json:"copy_claude_settings,omitempty"`
+	// WorktreePath is where new worktrees go, as a template over {{repo}} and
+	// {{name}} (see workspace.ResolveWorktreePath), e.g. "../{{repo}}.worktrees"
+	// or "~/worktrees". Empty keeps the sibling layout ../{{repo}}-{{name}}.
+	// A repo's .fleet.json / .fleet.local.json worktree_path overrides it.
+	WorktreePath         string `json:"worktree_path,omitempty"`
 	ConfirmBeforeRestart *bool  `json:"confirm_before_restart,omitempty"`
 	// OriginDeleteRemovesWorktrees controls what forgetting a whole origin row
 	// does to worktree directories on disk. Default true: each checkout follows
@@ -340,23 +346,13 @@ func (c *Config) IsAutoNameEnabled() bool {
 // (1/true/yes/y/on) — useful for running a local dev build without the
 // auto-updater overwriting it with the latest release.
 func (c *Config) IsAutoUpdateEnabled() bool {
-	if isTruthyEnv(os.Getenv("FLEET_AUTO_UPDATE_DISABLED")) {
+	if envflag.Set("FLEET_AUTO_UPDATE_DISABLED") {
 		return false
 	}
 	if c.AutoUpdate == nil {
 		return true
 	}
 	return *c.AutoUpdate
-}
-
-// isTruthyEnv returns true for common truthy values (1, true, yes, y, on).
-func isTruthyEnv(v string) bool {
-	switch strings.TrimSpace(strings.ToLower(v)) {
-	case "1", "true", "yes", "y", "on":
-		return true
-	default:
-		return false
-	}
 }
 
 // DefaultConfigPath returns the default config file path.

@@ -175,6 +175,22 @@ type Session struct {
 	paneFinishedFirstAt time.Time
 
 	deathRecorded bool // crash dump already written for the current life of this session; reset by Restart
+	// loadedDead marks a session read from state.db already in StatusError: its
+	// death belongs to an earlier fleet process, which wrote that dump (or had
+	// its chance to). deathRecorded is in-memory and starts false on every
+	// launch, so without this each launch re-detected the same dead tmux and
+	// wrote another dump — 29 for one session, 615 in all. Cleared by the
+	// relaunch paths together with deathRecorded. Deliberately separate from
+	// deathRecorded rather than seeding it: a stale non-dead hook file read at
+	// startup re-arms deathRecorded, which would bring the repeat dump back.
+	// Cleared once the session is seen alive after the load (clearLoadedDead*):
+	// a persisted error is not always a death — OpenCode reports a recoverable
+	// session.error with its pane still up — and a session revived in its own
+	// pane is a new life whose death must still be dumped.
+	loadedDead bool
+	// loadedAt is when FromRow built the session. A hook stamped after it is
+	// proof of a life since the load; one from before it is a stale file.
+	loadedAt time.Time
 
 	// launchResumed records whether the latest launch continued an existing
 	// conversation (a resume or fork id) rather than starting fresh, for
@@ -194,6 +210,16 @@ type Session struct {
 	tmuxSession  *tmux.Session
 	paneCapturer PaneCapturer // optional override for testing; if nil, uses tmuxSession
 	convActiveFn func() bool  // optional override for testing; if nil, reads the real transcript
+	// claudeWaitingFn overrides claudeWaitingFor in tests; nil reads Claude's
+	// real per-process status file.
+	claudeWaitingFn func() string
+	// claudeWaiting is the reason Claude's status file gave on the last status
+	// pass ("" when it doesn't say waiting); claudeBumpedFrom is the status that
+	// reading overrode to waiting, handed back once the file stops saying so.
+	// Without it a status a latch was only preserving (an ambiguous frame on an
+	// overridden running hook) would stay waiting after the question is gone.
+	claudeWaiting    string
+	claudeBumpedFrom Status
 	// Copilot test seams; nil reads tmux's pane-command cache / the real events.jsonl.
 	paneCmdFn        func() string
 	copilotAbortedFn func() bool
@@ -242,10 +268,10 @@ func (s *Session) buildAgentCmd() string {
 }
 
 // initialRunStatus is the status to show right after launching the agent.
-// Codex, OpenCode and Copilot fire no event until their first turn, so they start idle
-// (sitting at their prompt) rather than flashing running.
+// Codex, OpenCode, Copilot and Antigravity fire no event until their first turn, so
+// they start idle (sitting at their prompt) rather than flashing running.
 func (s *Session) initialRunStatus() Status {
-	if s.Agent == agent.Codex || s.Agent == agent.OpenCode || s.Agent == agent.Copilot {
+	if s.Agent == agent.Codex || s.Agent == agent.OpenCode || s.Agent == agent.Copilot || s.Agent == agent.Antigravity {
 		return StatusIdle
 	}
 	return StatusRunning
@@ -389,6 +415,12 @@ func (s *Session) sessionEnv() []string {
 	// the quotes, newlines or $(...) it contains.
 	if s.InitialPrompt != "" {
 		env = append(env, fmt.Sprintf("%s=%s", agent.PromptEnvVar, s.InitialPrompt))
+	}
+	// Every Antigravity launch reads this (its command always passes
+	// --settings), so it is set unconditionally: an unset variable would hand
+	// agy an empty --settings value.
+	if ag == agent.Antigravity {
+		env = append(env, fmt.Sprintf("%s=%s", agent.AntigravitySettingsEnvVar, agent.AntigravitySettings(resolvedProjectPath(s.ProjectPath))))
 	}
 	return env
 }
@@ -636,7 +668,11 @@ func (s *Session) conversationActivePastHook() bool {
 	if path == cachePath && fi.Size() == cacheSize && fi.ModTime().Equal(cacheMtime) {
 		last = cacheTS
 	} else {
-		last = lastLeadTranscriptTimestamp(path)
+		var turnEnded bool
+		last, turnEnded = lastLeadTranscriptTimestamp(path)
+		if turnEnded {
+			last = time.Time{} // the lead is parked: nothing it wrote is activity
+		}
 		s.mu.Lock()
 		s.convTranscriptPath = path
 		s.convTranscriptSize = fi.Size()
@@ -686,6 +722,15 @@ func (s *Session) MarkAccessed() {
 }
 
 // Acknowledge marks the session as seen by the user.
+// SetAccount repoints a live session at another Claude account. Under s.mu
+// because the status worker reads Account to find Claude's status file
+// (claudeWaitingFor); takes effect for the process on its next launch.
+func (s *Session) SetAccount(email string) {
+	s.mu.Lock()
+	s.Account = email
+	s.mu.Unlock()
+}
+
 func (s *Session) Acknowledge() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -784,6 +829,9 @@ func (s *Session) UpdateHookStatus(hs *HookStatus, resolveRotation bool) bool {
 	if s.Agent == agent.Copilot && !s.copilotHookAccepted(hs) {
 		return false
 	}
+	if s.Agent == agent.Antigravity && !s.antigravityHookAccepted(hs) {
+		return false
+	}
 
 	// A Copilot that never fired a hook has no pid to retire, yet still sends a
 	// SessionEnd (it carries a reason) when the relaunch kills it. Copilot fires
@@ -821,8 +869,8 @@ func (s *Session) UpdateHookStatus(hs *HookStatus, resolveRotation bool) bool {
 		negCached := owner != "" && s.rotRejects[hs.SessionID] != nil && s.rotRejects[hs.SessionID].owner == owner
 		frozenHook, frozenHookAt := s.hookStatus, s.hookUpdatedAt
 		s.mu.RUnlock()
-		// Copilot's ownership was settled by copilotHookAccepted above.
-		if owner != "" && hs.SessionID != owner && s.Agent != agent.Copilot {
+		// Copilot's and Antigravity's ownership was settled above.
+		if owner != "" && hs.SessionID != owner && s.Agent != agent.Copilot && s.Agent != agent.Antigravity {
 			switch {
 			case forkParent != "" && owner == forkParent:
 				// This session was forked (`claude --resume <parent> --fork-session`).
@@ -978,6 +1026,11 @@ func (s *Session) UpdateHookStatus(hs *HookStatus, resolveRotation bool) bool {
 		// "finished", since it sends the same one for /clear.
 		if hs.Status != "" && hs.Status != "dead" && hs.Reason == "" {
 			s.deathRecorded = false
+			// Only a hook written after the load proves a new life; the
+			// stale file read at startup must not lift the latch.
+			if hs.UpdatedAt.After(s.loadedAt) {
+				s.loadedDead = false
+			}
 		}
 	}
 	s.hookStatus = hs.Status
@@ -1106,7 +1159,7 @@ func (s *Session) Restart() error {
 	// hook event, which flips the freshly-restarted session straight back to
 	// error and triggers a misleading crash dump.
 	s.clearHookState()
-	s.awaitRetiredCopilot(oldAgentPID, false)
+	s.awaitRetiredAgent(oldAgentPID, false)
 
 	// Recreate tmux session with same config. Mutate s.tmuxSession under
 	// s.mu so concurrent triggerCrashDump readers see a consistent pointer.
@@ -1116,6 +1169,7 @@ func (s *Session) Restart() error {
 	s.TmuxSessionName = newTmux.Name
 	s.Status = StatusStarting
 	s.deathRecorded = false
+	s.loadedDead = false
 	s.launchResumed = s.launchWillResumeLocked()
 	s.mu.Unlock()
 
@@ -1138,9 +1192,19 @@ func (s *Session) Restart() error {
 	return nil
 }
 
+// Relaunching reports whether a Restart or RespawnClaude is in flight. Mid
+// relaunch the session already names its new tmux session, which does not
+// exist yet, so anything reading liveness must leave it alone — UpdateStatus
+// does, and so must code adopting another process's relaunch or suspend.
+func (s *Session) Relaunching() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.relaunching > 0
+}
+
 // beginRelaunch marks the session starting and keeps UpdateStatus off it until
 // endRelaunch. Between the kill and the new launch the old tmux is gone (or the
-// pane is at a shell) — for up to retiredExitTimeout while a Copilot exits — and
+// pane is at a shell) — for up to retiredExitTimeout while a Copilot or Antigravity exits — and
 // the liveness gates would read that as a crash, with a crash dump to match.
 func (s *Session) beginRelaunch() {
 	s.mu.Lock()
@@ -1191,11 +1255,12 @@ func (s *Session) RespawnClaude() error {
 	s.clearHookState()
 	s.markRelaunchQuiet()
 	// respawn-pane kills and relaunches in one step, leaving no gap to wait in,
-	// so a Copilot is stopped first.
-	s.awaitRetiredCopilot(oldAgentPID, true)
+	// so a Copilot or Antigravity is stopped first.
+	s.awaitRetiredAgent(oldAgentPID, true)
 	s.mu.Lock()
 	s.Status = StatusStarting
 	s.deathRecorded = false
+	s.loadedDead = false
 	s.launchResumed = s.launchWillResumeLocked()
 	s.mu.Unlock()
 
@@ -1330,10 +1395,22 @@ func (s *Session) ResolveLaunchID() (launchID, healedFrom string) {
 // during the gap between tmux respawn and the new Claude's first hook event.
 func (s *Session) clearHookState() {
 	s.mu.Lock()
+	s.resetHookStateLocked()
+	s.mu.Unlock()
+	hookFile := filepath.Join(hooks.GetHooksDir(), s.ID+".json")
+	if err := os.Remove(hookFile); err != nil && !os.IsNotExist(err) {
+		debuglog.Logger.Warn("session: clear hook file failed", "id", s.ID, "path", hookFile, "err", err)
+	}
+}
+
+// resetHookStateLocked is clearHookState's in-memory half. Caller holds s.mu.
+func (s *Session) resetHookStateLocked() {
 	s.hookStatus = ""
 	s.hookReason = ""
 	s.hookUpdatedAt = time.Time{}
 	s.hookOverriddenAt = time.Time{}
+	s.claudeWaiting = ""
+	s.claudeBumpedFrom = ""
 	s.ownerSessionID = ""
 	if s.ownerPID > 0 {
 		s.retiredPID, s.retiredAt = s.ownerPID, time.Now()
@@ -1350,11 +1427,68 @@ func (s *Session) clearHookState() {
 	// its next SessionStart and re-arm the unconditional fork-adoption branch — the
 	// next foreign hook (incl. a nested child) would then be force-adopted.
 	s.forkParentID = ""
-	s.mu.Unlock()
-	hookFile := filepath.Join(hooks.GetHooksDir(), s.ID+".json")
-	if err := os.Remove(hookFile); err != nil && !os.IsNotExist(err) {
-		debuglog.Logger.Warn("session: clear hook file failed", "id", s.ID, "path", hookFile, "err", err)
+}
+
+// SeedStableContent primes the stale-running-hook check for an observer that
+// sees the pane once — a one-shot CLI process — rather than across ticks.
+//
+// The TUI's worker concludes a "running" hook is stale once the pane has looked
+// the same for >10s with no tmux activity (applyHookRunning). It learns "looked
+// the same" by watching; a one-shot process never watches, so an interrupted
+// turn (Esc fires no Stop hook) would read running forever. since is tmux's own
+// window_activity — the last time the pane produced output — which is the same
+// fact recorded by tmux, and the rule already defers to it.
+//
+// Only for a "running" hook. In the waiting path the same clock means "content
+// changed recently", and seeding it there would flip a fresh prompt to running.
+func (s *Session) SeedStableContent(rawPane string, since time.Time) {
+	if rawPane == "" || since.IsZero() {
+		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hookStatus != "running" {
+		return
+	}
+	s.lastContentHash = hashContent(normalizeForHash(rawPane))
+	s.lastContentChangeAt = since
+}
+
+// AdoptExternalRelaunch points the session at a tmux session another fleet
+// process launched for it — `fleet restart` or `fleet resume` from the CLI —
+// so this process stops reading the dead one and calling it an error (and a
+// user pressing r here doesn't start a second agent on the same conversation).
+//
+// The old agent's hook state is dropped from memory, as a relaunch here would.
+// Unlike clearHookState the status file is left alone: the relaunching process
+// already removed the old one, and by now the file may be the new agent's.
+//
+// The status restarts at starting, as after a relaunch here; the next pass
+// reads the new pane. The row's own status is no guide — this process's worker
+// may already have written "error" into it.
+func (s *Session) AdoptExternalRelaunch(tmuxName, claudeSessionID string) {
+	ts := tmux.ReconnectSession(tmuxName, s.Title, s.ProjectPath)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tmuxSession = ts
+	s.TmuxSessionName = tmuxName
+	s.Status = StatusStarting
+	s.deathRecorded = false
+	s.loadedDead = false
+	if claudeSessionID != "" {
+		s.ClaudeSessionID = claudeSessionID
+	}
+	s.resetHookStateLocked()
+}
+
+// AdoptExternalSuspend records that another fleet process suspended the
+// session (`fleet suspend`): its tmux is gone on purpose, so the status
+// pipeline must leave it alone rather than report a crash.
+func (s *Session) AdoptExternalSuspend() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Status = StatusSuspended
+	s.resetHookStateLocked()
 }
 
 // UpdateStatus detects the session status from pane content.
@@ -1405,6 +1539,7 @@ func (s *Session) UpdateStatus() {
 		}
 		return
 	}
+	s.clearLoadedDeadIfPaneOnlyDeath()
 
 	// Hook fast path: hooks are authoritative as long as the session is alive.
 	// No time-based expiry — IsAlive/IsPaneDead above handle stale scenarios.
@@ -1452,6 +1587,11 @@ func (s *Session) UpdateStatus() {
 		return
 	}
 
+	if s.Agent == agent.Antigravity {
+		s.updateAntigravityStatus(oldStatus, hasHook, hookStatus, log)
+		return
+	}
+
 	if s.Agent == agent.Codex {
 		s.updatePaneLedStatus("codex", oldStatus, hasHook, hookStatus, hookReason, codexPaneWaiting, codexPaneRunning, nil, log)
 		return
@@ -1468,9 +1608,9 @@ func (s *Session) UpdateStatus() {
 // applyHookStatus maps an authoritative hook/plugin status string
 // (running/waiting/finished/dead) onto the session, honoring the acknowledged
 // flag (finished→idle once acknowledged) and triggering a crash dump on dead.
-// Used by Codex and Copilot (when the pane is at rest, the hook decides; Copilot
-// also for "dead" once its pane is back at a shell) and OpenCode (which is
-// purely plugin-driven with no pane fallback).
+// Used by Codex, Copilot and Antigravity (when the pane is at rest, the hook
+// decides; Copilot and Antigravity also for "dead" once the pane is back at a
+// shell) and OpenCode (which is purely plugin-driven with no pane fallback).
 func (s *Session) applyHookStatus(oldStatus Status, hookStatus, hookReason string, log *slog.Logger) {
 	hookSaysDead := false
 	errReason := ""
@@ -1555,10 +1695,27 @@ func (s *Session) updateStatusFromHook(oldStatus Status, hookStatus, hookReason 
 		}
 	}
 
+	// Claude's own word that it is blocked on the user (see claude_proc_status.go).
+	// Read before the lock like the transcript: one small file, keyed by pid.
+	claudeWaiting := ""
+	if hookStatus != "dead" {
+		claudeWaiting = s.claudeWaitingFor()
+	}
+
 	hookSaysDead := false
 	func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+
+		// Claude's file has stopped saying waiting: hand back the status it
+		// overrode, so the hook and pane below start from their own verdict.
+		if claudeWaiting == "" && s.claudeBumpedFrom != "" {
+			if s.Status == StatusWaiting {
+				s.Status = s.claudeBumpedFrom
+				s.Acknowledged = s.claudeBumpedFrom == StatusIdle
+			}
+			s.claudeBumpedFrom = ""
+		}
 
 		switch hookStatus {
 		case "running":
@@ -1572,6 +1729,26 @@ func (s *Session) updateStatusFromHook(oldStatus Status, hookStatus, hookReason 
 			s.lastContentChangeAt = time.Time{}
 			s.Status = StatusError
 			hookSaysDead = true
+		}
+
+		// Applied last, over whatever the hook and pane concluded: when Claude
+		// says it is waiting on the user, it is. This covers the gaps where
+		// fleet's own signals disagree with the screen — a waiting hook
+		// overridden to finished before the prompt rendered, or a queued
+		// message's running hook masking an open question. It only ever adds
+		// waiting; the latches the apply* functions set stay in place, so once
+		// Claude stops saying so the pane takes over exactly as before.
+		if hookSaysDead {
+			claudeWaiting = ""
+		}
+		s.claudeWaiting = claudeWaiting
+		if claudeWaiting != "" && s.Status != StatusWaiting {
+			s.claudeBumpedFrom = s.Status
+			s.Status = StatusWaiting
+			s.Acknowledged = false
+			if oldStatus != StatusWaiting {
+				log.Info("claude's status file says waiting, overriding", "waitingFor", claudeWaiting, "hookStatus", hookStatus, "paneStatus", paneStatus)
+			}
 		}
 
 		if s.Status != oldStatus {
@@ -1606,14 +1783,37 @@ func (s *Session) applyHookRunning(oldStatus Status, paneContent string, paneSta
 	// hook landed). Clear the override and fall through to the normal path so
 	// the stability heuristic can re-engage if Claude stops again — otherwise
 	// the session would be stuck at Running forever until the next hook.
+	//
+	// The latch also follows a prompt on screen, both ways. A prompt appearing
+	// after the override latched finished recovers to waiting; a prompt the
+	// override latched as waiting that leaves the screen for an idle box (Esc
+	// on the question) settles to finished — answering it resumes the agent,
+	// which the running escape above already covers.
+	//
+	// Only a prompt shown by its layout counts (paneShowsPromptStructurally): the
+	// text fallback matches approval wording left in scrollback, and a running
+	// hook is otherwise never overridden to waiting by the pane.
+	promptOnScreen := paneStatus == StatusWaiting && paneShowsPromptStructurally(paneContent, log)
 	if !s.hookOverriddenAt.IsZero() && s.hookOverriddenAt.Equal(s.hookUpdatedAt) {
-		if paneStatus == StatusRunning {
+		switch {
+		case paneStatus == StatusRunning:
 			s.hookOverriddenAt = time.Time{}
 			s.lastContentHash = ""
 			s.lastContentChangeAt = time.Time{}
 			log.Info("overridden running hook but pane shows running, resuming")
 			// fall through to normal running path
-		} else {
+		case promptOnScreen:
+			if s.Status != StatusWaiting {
+				log.Info("overridden running hook but pane shows waiting prompt, recovering to waiting")
+			}
+			s.Status = StatusWaiting
+			s.Acknowledged = false
+			return
+		case paneStatus == StatusFinished && s.Status == StatusWaiting:
+			s.Status = StatusFinished
+			log.Info("overridden running hook: prompt left the screen, settling to finished")
+			return
+		default:
 			return // preserve whatever state the stability override concluded
 		}
 	}
@@ -1658,6 +1858,23 @@ func (s *Session) applyHookRunning(oldStatus Status, paneContent string, paneSta
 			return
 		}
 		// Content stable >10s while hook says running — hook is stale.
+		//
+		// A prompt structurally on screen wins over finished. The newest hook
+		// isn't always the truth: a message typed while an AskUserQuestion is
+		// open is queued, and queueing fires UserPromptSubmit, so a running hook
+		// lands AFTER the PermissionRequest and masks it while nothing runs.
+		// The "never override running to waiting" rule above guards a FRESH
+		// running hook against approval text in scrollback; this one has
+		// already been ruled stale, and the only other answer is finished.
+		// Even so, only a structural prompt counts (promptOnScreen), never
+		// the approvalPatterns text fallback.
+		if promptOnScreen {
+			s.Status = StatusWaiting
+			s.hookOverriddenAt = s.hookUpdatedAt
+			log.Info("content stable >10s, hook says running, but pane shows a prompt — waiting",
+				"stableSince", s.lastContentChangeAt.Format(time.TimeOnly))
+			return
+		}
 		// Preserve idle if already acknowledged (don't bounce back to finished).
 		if oldStatus == StatusIdle {
 			s.Status = StatusIdle
@@ -2102,6 +2319,7 @@ type StatusSnapshot struct {
 	ProjectPath     string
 	TmuxSessionName string
 	ClaudeSessionID string
+	Account         string
 
 	Status       Status
 	Acknowledged bool
@@ -2135,6 +2353,7 @@ func (s *Session) SnapshotData(rawPane string) StatusSnapshot {
 		ProjectPath:         s.ProjectPath,
 		TmuxSessionName:     s.TmuxSessionName,
 		ClaudeSessionID:     s.ClaudeSessionID,
+		Account:             s.Account,
 		Status:              s.Status,
 		Acknowledged:        s.Acknowledged,
 		HookStatus:          s.hookStatus,
@@ -2155,6 +2374,15 @@ func (s *Session) SnapshotData(rawPane string) StatusSnapshot {
 // Copilot's own footers for Copilot ("" when its pane is at rest), Claude's
 // detector otherwise.
 func detectPaneStatusFor(a agent.Type, clean string) Status {
+	if a == agent.Antigravity {
+		switch {
+		case antigravityPaneWaiting(clean):
+			return StatusWaiting
+		case antigravityPaneRunning(clean):
+			return StatusRunning
+		}
+		return ""
+	}
 	if a == agent.Copilot {
 		switch {
 		case copilotPaneWaiting(clean):
@@ -2165,6 +2393,25 @@ func detectPaneStatusFor(a agent.Type, clean string) Status {
 		return ""
 	}
 	return detectStatus(clean, debuglog.Logger)
+}
+
+// clearLoadedDeadIfPaneOnlyDeath lifts the loaded-dead latch for an agent
+// whose only death signal is the pane or tmux session going away (Codex,
+// OpenCode): for them, passing those two checks is proof the agent is alive,
+// so a row persisted as error was an in-session error (OpenCode's recoverable
+// session.error), not a death. Claude and Copilot can also die by hook, which
+// the watcher may not have seeded yet on the first pass, so they wait for a
+// fresh hook instead (UpdateHookStatus).
+func (s *Session) clearLoadedDeadIfPaneOnlyDeath() {
+	if s.Agent != agent.Codex && s.Agent != agent.OpenCode {
+		return
+	}
+	s.mu.Lock()
+	// A dead hook is still a death report, whatever the pane says.
+	if s.hookStatus != "dead" {
+		s.loadedDead = false
+	}
+	s.mu.Unlock()
 }
 
 // FromRow reconstructs a Session from a storage row, reconnecting to tmux.
@@ -2201,6 +2448,8 @@ func FromRow(row *SessionRow) *Session {
 		snoozedUntil: row.SnoozedUntil,
 		groupID:      row.GroupID,
 		tmuxSession:  ts,
+		loadedDead:   status == StatusError,
+		loadedAt:     time.Now(),
 	}
 }
 
@@ -2222,6 +2471,7 @@ var (
 		"Yes, allow once",
 		"No, and tell Claude",
 		"Do you trust the files",
+		"Yes, I trust this folder", // the folder-trust dialog's wording since it became "Quick safety check"
 		"Allow this MCP server",
 	}
 	// Patterns in recent lines that indicate Claude is idle at the prompt.
@@ -2246,7 +2496,7 @@ func codexPaneWaiting(content string) bool {
 }
 
 // updatePaneLedStatus is the status rule for agents whose hooks are incomplete
-// (Codex, Copilot): a definite pane state — a wait prompt, or a working footer —
+// (Codex, Copilot, Antigravity): a definite pane state — a wait prompt, or a working footer —
 // overrides a possibly stale hook; only an at-rest pane lets the hook decide
 // running/finished/idle, and with no hook at all it settles to idle.
 // adjustHook, when set, may rewrite the hook status before it is applied.
@@ -2266,6 +2516,20 @@ func (s *Session) updatePaneLedStatus(name string, oldStatus Status, hasHook boo
 	if !captured && !hasHook {
 		return
 	}
+	if paneWaiting || paneRunning || !captured {
+		// The pane disagrees with "at rest" — or couldn't be read, which is not
+		// evidence of it — so any confirmation adjustHook has been building
+		// (Antigravity's) starts over.
+		s.mu.Lock()
+		s.resetPaneFinishedConfirmLocked()
+		s.mu.Unlock()
+	}
+	if !captured && adjustHook != nil {
+		// The raw hook is exactly what adjustHook exists to correct (a cancelled
+		// turn's hook still says running), so applying it unadjusted would undo a
+		// turn already settled. Wait for a readable pane.
+		return
+	}
 	switch {
 	case paneWaiting:
 		if oldStatus != StatusWaiting {
@@ -2278,8 +2542,8 @@ func (s *Session) updatePaneLedStatus(name string, oldStatus Status, hasHook boo
 			log.Info("status changed ("+name+" pane)", "old", oldStatus, "new", StatusRunning)
 		}
 	case hasHook:
-		// Pane at rest — it can't tell running from finished from idle at the
-		// prompt, so the hook decides.
+		// Pane at rest (or unreadable) — it can't tell running from finished
+		// from idle at the prompt, so the hook decides.
 		if adjustHook != nil {
 			hookStatus = adjustHook(hookStatus)
 		}
@@ -2613,6 +2877,40 @@ func hasWhimsicalDuration(lower string) bool {
 // from code or conversation text containing approval-related strings.
 // recentLines is ordered from bottom (index 0 = last non-empty line).
 func detectWaiting(recentLines []string, _ string, log *slog.Logger) Status {
+	if detectWaitingStructural(recentLines, log) {
+		return StatusWaiting
+	}
+
+	// Text pattern fallback: highly specific strings that only appear in
+	// Claude's permission UI, not in normal code or conversation.
+	bottomContent := strings.Join(recentLines[:min(15, len(recentLines))], "\n")
+	for _, pattern := range approvalPatterns {
+		if strings.Contains(bottomContent, pattern) {
+			log.Debug("detectStatus: matched approval pattern", "pattern", pattern)
+			return StatusWaiting
+		}
+	}
+
+	return ""
+}
+
+// paneShowsPromptStructurally reports whether content shows a prompt by its
+// layout alone — the numbered menu with its footer, the team waiting box, or
+// the AskUserQuestion footer — leaving out detectWaiting's approvalPatterns
+// text fallback. It is the bar for overriding a running hook to waiting: the
+// fallback matches anywhere in the bottom 15 lines, so a "Yes, allow once"
+// still in scrollback would otherwise pin a session to waiting.
+func paneShowsPromptStructurally(content string, log *slog.Logger) bool {
+	if content == "" {
+		return false
+	}
+	lines := strings.Split(strings.TrimRight(content, "\n"), "\n")
+	return detectWaitingStructural(extractRecentLines(lines, 50), log)
+}
+
+// detectWaitingStructural is detectWaiting's layout checks, without the text
+// fallback. recentLines is ordered from bottom (index 0 = last non-empty line).
+func detectWaitingStructural(recentLines []string, log *slog.Logger) bool {
 	bottomN := 15
 	if bottomN > len(recentLines) {
 		bottomN = len(recentLines)
@@ -2659,7 +2957,7 @@ func detectWaiting(recentLines []string, _ string, log *slog.Logger) Status {
 	}
 	if hasCursorOnOption && hasOtherOption && hasMenuFooter {
 		log.Debug("detectStatus: matched permission menu structure")
-		return StatusWaiting
+		return true
 	}
 
 	// Structural check: team waiting box.
@@ -2669,7 +2967,7 @@ func detectWaiting(recentLines []string, _ string, log *slog.Logger) Status {
 		trimmedLine := strings.TrimSpace(recentLines[i])
 		if strings.HasPrefix(trimmedLine, "│") && strings.Contains(trimmedLine, "Waiting for team lead") {
 			log.Debug("detectStatus: matched team waiting box", "line", trimmedLine)
-			return StatusWaiting
+			return true
 		}
 	}
 
@@ -2696,21 +2994,10 @@ func detectWaiting(recentLines []string, _ string, log *slog.Logger) Status {
 	for i := 0; i < footerN; i++ {
 		if isAskUserQuestionFooter(recentLines[i]) {
 			log.Debug("detectStatus: matched askuserquestion footer")
-			return StatusWaiting
+			return true
 		}
 	}
-
-	// Text pattern fallback: highly specific strings that only appear in
-	// Claude's permission UI, not in normal code or conversation.
-	bottomContent := strings.Join(recentLines[:bottomN], "\n")
-	for _, pattern := range approvalPatterns {
-		if strings.Contains(bottomContent, pattern) {
-			log.Debug("detectStatus: matched approval pattern", "pattern", pattern)
-			return StatusWaiting
-		}
-	}
-
-	return ""
+	return false
 }
 
 // isAskUserQuestionFooter reports whether line is the AskUserQuestion dialog's
@@ -2996,6 +3283,8 @@ func PaneIndicatesWaiting(a agent.Type, rawPane string) bool {
 		return codexPaneWaiting(clean)
 	case agent.Copilot:
 		return copilotPaneWaiting(clean)
+	case agent.Antigravity:
+		return antigravityPaneWaiting(clean)
 	case agent.OpenCode:
 		return false
 	default:
@@ -3016,14 +3305,25 @@ func StripANSI(content string) string {
 
 	i := 0
 	for i < len(content) {
-		switch content[i] {
-		case '\x1b':
+		c := content[i]
+		switch {
+		case c == '\x1b':
 			i = skipESCSequence(content, i+1)
-		case '\x9B':
-			i = skipCSIParams(content, i+1)
-		default:
-			b.WriteByte(content[i])
+		case c < utf8.RuneSelf:
+			b.WriteByte(c)
 			i++
+		default:
+			// Decode before matching the 8-bit CSI: 0x9B is also a UTF-8
+			// continuation byte, the last byte of "▛" (U+259B) among others, and
+			// matching it bytewise ate the rune and the text after it. Only the
+			// C1 control itself (U+009B) or a lone invalid 0x9B byte is a CSI.
+			r, size := utf8.DecodeRuneInString(content[i:])
+			if r == '\x9B' || (r == utf8.RuneError && size == 1 && c == '\x9B') {
+				i = skipCSIParams(content, i+size)
+				continue
+			}
+			b.WriteString(content[i : i+size])
+			i += size
 		}
 	}
 

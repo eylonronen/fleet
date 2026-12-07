@@ -1080,11 +1080,15 @@ const (
 	// dots (●○◐). A hexagon (U+2B21) was tried first but falls back to a wider
 	// glyph in those fonts, shifting the title. △ is a clean third shape, distinct
 	// from the star and the diamond. ⚇ (Misc Symbols, East-Asian-Neutral, in
-	// Menlo) reads as Copilot's goggles.
-	claudeGlyph   = "✻"
-	codexGlyph    = "◇"
-	opencodeGlyph = "△"
-	copilotGlyph  = "⚇"
+	// Menlo) reads as Copilot's goggles. ✧ (Dingbats, East-Asian-Neutral, in
+	// Menlo — checked against its cmap, where the concave diamond U+27E1 is
+	// missing) is Antigravity: the four-pointed sparkle of the Gemini models it
+	// runs, and a different silhouette from Claude's eight-spoked ✻.
+	claudeGlyph      = "✻"
+	codexGlyph       = "◇"
+	opencodeGlyph    = "△"
+	copilotGlyph     = "⚇"
+	antigravityGlyph = "✧"
 )
 
 // agentGlyph returns the sigil for a session's agent. An empty or unrecognized
@@ -1097,6 +1101,8 @@ func agentGlyph(t agent.Type) string {
 		return opencodeGlyph
 	case agent.Copilot:
 		return copilotGlyph
+	case agent.Antigravity:
+		return antigravityGlyph
 	default:
 		return claudeGlyph
 	}
@@ -1150,7 +1156,7 @@ func prBadgeText(pr *github.PR) string {
 	if pr.ReviewDecision == "CHANGES_REQUESTED" || pr.UnresolvedThreads > 0 {
 		icons += "↩"
 	}
-	if icons == "" && pr.ReviewDecision == "APPROVED" && pr.CIStatus == "SUCCESS" {
+	if icons == "" && pr.ReadyToMerge() {
 		icons = "✓"
 	}
 	// Nothing to fix: name what the PR is waiting on, so a yellow badge says
@@ -1180,7 +1186,7 @@ const (
 	prBadgeMerged
 	prBadgeDraft
 	prBadgeFail  // red: CI failed, changes requested, unresolved threads, or conflicts
-	prBadgeReady // green: approved + CI passed
+	prBadgeReady // green: approved + CI passed + GitHub not blocking the merge (github.PR.ReadyToMerge)
 )
 
 func prVerdict(pr *github.PR) prBadgeVerdict {
@@ -1195,7 +1201,7 @@ func prVerdict(pr *github.PR) prBadgeVerdict {
 		return prBadgeDraft
 	case pr.CIStatus == "FAILURE" || pr.ReviewDecision == "CHANGES_REQUESTED" || pr.UnresolvedThreads > 0 || pr.HasConflicts:
 		return prBadgeFail
-	case pr.ReviewDecision == "APPROVED" && pr.CIStatus == "SUCCESS":
+	case pr.ReadyToMerge():
 		return prBadgeReady
 	}
 	return prBadgePending

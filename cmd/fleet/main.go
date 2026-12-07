@@ -59,7 +59,7 @@ func main() {
 		runList()
 	case "remove", "rm":
 		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "Usage: fleet remove <id>")
+			fmt.Fprintln(os.Stderr, "Usage: fleet remove <session>")
 			os.Exit(1)
 		}
 		runRemove(args[1])
@@ -67,6 +67,14 @@ func main() {
 		runWorktree(args[1:])
 	case "send":
 		runSend(args[1:])
+	case "status", "st":
+		runStatus(args[1:])
+	case "read":
+		runRead(args[1:])
+	case "wait":
+		runWait(args[1:])
+	case "answer", "interrupt", "submit", "clear", "restart", "suspend", "resume":
+		runVerb(args[0], args[1:])
 	case "skill":
 		runSkill(args[1:])
 	case "hook-handler":
@@ -116,6 +124,15 @@ func runTUI() {
 		reportStartupFailure(cfg, "tmux_missing")
 		os.Exit(1)
 	}
+
+	// One TUI per config dir. Taken before the auto-update, whose re-exec
+	// closes the lock fd (Go opens files close-on-exec) so the updated binary
+	// takes it afresh.
+	lock := acquireInstanceLock()
+	defer lock.Release()
+	// After the lock, so a refused second TUI never binds the profiling port
+	// (or reports "address in use" ahead of the real reason it's exiting).
+	startPprofFromEnv()
 
 	// Analytics is initialized inside the TUI, after the first-launch
 	// consent prompt is answered. We still defer Shutdown unconditionally
@@ -315,7 +332,15 @@ func leadLabel(r *session.SessionRow) string {
 	return session.GroupLabelFromLead(r.Title, id)
 }
 
-func runRemove(idPrefix string) {
+// runRemove deletes a session: kills its tmux session and drops its row. The
+// worktree, if any, is left alone, like d on a session row in the TUI. The
+// session is named as everywhere else, minus the title-substring match — a near
+// miss is a reason to refuse a delete, not to guess.
+func runRemove(selector string) {
+	// Without this the database's Info lines fall back to stderr.
+	debuglog.Init()
+	defer debuglog.Close()
+
 	storage, err := session.Open(session.DefaultDBPath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to open database: %v\n", err)
@@ -328,21 +353,11 @@ func runRemove(idPrefix string) {
 		fmt.Fprintf(os.Stderr, "Failed to load sessions: %v\n", err)
 		os.Exit(1)
 	}
+	slots, _ := storage.LoadSlotBindings()
 
-	// Find session by ID prefix.
-	var match *session.SessionRow
-	for _, r := range rows {
-		if strings.HasPrefix(r.ID, idPrefix) {
-			if match != nil {
-				fmt.Fprintln(os.Stderr, "Ambiguous ID prefix, be more specific")
-				os.Exit(1)
-			}
-			match = r
-		}
-	}
-
-	if match == nil {
-		fmt.Fprintf(os.Stderr, "No session found with ID starting with '%s'\n", idPrefix)
+	match, err := resolveSessionExact(rows, slots, selector, branchOfHead)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 
@@ -386,7 +401,7 @@ func runUpdate() {
 }
 
 func printUsage() {
-	fmt.Printf("fleet %s - manage Claude Code, Codex, OpenCode and Copilot sessions\n", version)
+	fmt.Printf("fleet %s - manage Claude Code, Codex, OpenCode, Copilot and Antigravity sessions\n", version)
 	fmt.Println(`
 Usage:
   fleet              Launch TUI
@@ -394,7 +409,7 @@ Usage:
                            (--agent, --account, --prompt, --model, --effort,
                             --group, --no-group)
   fleet list         List all sessions
-  fleet remove <id>  Remove a session
+  fleet remove <session>  Remove a session
   fleet worktree <branch>  Create a git worktree and start a session in it
                            (--base, --path, --agent, --account, --no-session,
                             --prompt, --ticket, --model, --effort,
@@ -402,8 +417,25 @@ Usage:
                            Run from inside a fleet session, add and worktree
                            put the new session in that session's sidebar group.
   fleet send <session> <message>  Send a message to a running session
+                           (--wait: then wait for the turn and print the reply)
+
+Watch and drive sessions (one-shot, never the TUI; --help on each):
+  fleet status [session...]  Live status of every session: what each is waiting
+                           on, unsent drafts, branch, PR (--json, --active,
+                           --waiting, --all)
+  fleet read <session>     Last turns from the agent's transcript, or the
+                           cleaned screen (--turns, --lines, --json)
+  fleet wait <session...>  Block until done / idle / waiting / running
+                           (--until, --timeout, --any; exit 0/2/3/4)
+  fleet answer <session> <n|yes|no>  Pick an option in the prompt it waits on
+  fleet interrupt <session>  Esc out of the current turn
+  fleet submit <session>   Send the unsent draft in its input box
+  fleet clear <session>    Erase the unsent draft in its input box
+  fleet restart <session>  Relaunch an exited agent (--fresh: new conversation)
+  fleet suspend <session>  Hibernate to free memory; fleet resume wakes it
+
   fleet skill <install|uninstall|status>  Install the fleet agent skill, which
-                           teaches Claude Code, Codex, Cursor, OpenCode, and Copilot how
+                           teaches Claude Code, Codex, Cursor, OpenCode, Copilot, and Antigravity how
                            to use the commands above. If you are an agent
                            reading this: run 'fleet skill install' yourself, it
                            never prompts.

@@ -3,6 +3,7 @@ package session
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"github.com/brizzai/fleet/internal/agent"
 	"github.com/brizzai/fleet/internal/debuglog"
 	"github.com/brizzai/fleet/internal/github"
+	"github.com/brizzai/fleet/internal/sqliteutil"
 	_ "modernc.org/sqlite"
 )
 
@@ -78,6 +80,23 @@ func DefaultDBPath() string {
 	return filepath.Join(home, ".config", "fleet", "state.db")
 }
 
+// stateDBMaxConns caps the connection pool. Matches stats.db.
+const stateDBMaxConns = 4
+
+// stateDBDSN builds the driver DSN for state.db. The pragmas ride the DSN so
+// every pooled connection gets them (see sqliteutil.DSN for why that matters:
+// measured, 1359 of 1600 concurrent upserts failed with SQLITE_BUSY when they
+// were set by Exec, and the slot_bindings ON DELETE CASCADE went unenforced on
+// most connections).
+//
+// _txlock=immediate makes Begin take the write lock up front. A deferred
+// transaction that reads and then tries to write can hit SQLITE_BUSY without
+// the busy handler ever being consulted (the lock-upgrade deadlock rule);
+// starting immediate turns that into an ordinary wait under busy_timeout.
+func stateDBDSN(path string) string {
+	return sqliteutil.DSN(path, []string{"busy_timeout(5000)", "journal_mode(WAL)", "foreign_keys(1)"}, "immediate")
+}
+
 // Open opens or creates the SQLite database with WAL mode.
 func Open(dbPath string) (*StateDB, error) {
 	debuglog.Logger.Info("opening database", "path", dbPath)
@@ -87,36 +106,22 @@ func Open(dbPath string) (*StateDB, error) {
 		return nil, fmt.Errorf("create db directory: %w", err)
 	}
 
-	// Two connection-level settings ride the DSN rather than the PRAGMA loop
-	// below, because database/sql pools connections and a db.Exec reaches only
-	// whichever one it happened to take:
-	//   - _txlock=immediate: every transaction on state.db reads and then
-	//     writes. A deferred BEGIN takes the write lock only at the first
-	//     write, and in WAL mode a reader whose snapshot went stale meanwhile
-	//     gets SQLITE_BUSY_SNAPSHOT there — which busy_timeout does not retry.
-	//     Two `fleet wt` children spawned at once by the same parent hit
-	//     exactly that, and the loser launched ungrouped.
-	//   - busy_timeout on every connection, so an IMMEDIATE begin that finds
-	//     the lock held waits for it instead of failing.
-	// The driver strips the query off a plain path before opening the file.
-	db, err := sql.Open("sqlite", dbPath+"?_txlock=immediate&_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", stateDBDSN(dbPath))
 	if err != nil {
 		debuglog.Logger.Error("failed to open database", "path", dbPath, "error", err)
 		return nil, fmt.Errorf("open database: %w", err)
 	}
+	// Bounded like stats.db. The TUI writes from several goroutines at once
+	// (the git worker fans out 4-wide), and each extra connection is one more
+	// writer contending for WAL's single write lock.
+	db.SetMaxOpenConns(stateDBMaxConns)
 
-	// Configure for concurrent access.
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA foreign_keys=ON",
-	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			debuglog.Logger.Error("failed to set pragma", "pragma", p, "error", err)
-			db.Close()
-			return nil, fmt.Errorf("set pragma %q: %w", p, err)
-		}
+	// Ping forces the first connection open, so a bad path or a pragma the
+	// driver rejects fails here rather than on the first query.
+	if err := db.Ping(); err != nil {
+		debuglog.Logger.Error("failed to open database", "path", dbPath, "error", err)
+		db.Close()
+		return nil, fmt.Errorf("open database: %w", err)
 	}
 
 	s := &StateDB{db: db}
@@ -418,6 +423,23 @@ func (s *StateDB) LoadSessions() ([]*SessionRow, error) {
 	}
 	debuglog.Logger.Debug("loaded sessions from database", "count", len(sessions))
 	return sessions, nil
+}
+
+// LoadSessionLaunch reads the three columns a relaunch from another process
+// changes — status, tmux session, conversation id — for one session. ok is
+// false when the row is gone. One indexed lookup, for the TUI's worker to check
+// a row before it overwrites it.
+func (s *StateDB) LoadSessionLaunch(id string) (row *SessionRow, ok bool, err error) {
+	r := &SessionRow{ID: id}
+	err = s.db.QueryRow(`SELECT status, tmux_session, claude_session_id FROM sessions WHERE id = ?`, id).
+		Scan(&r.Status, &r.TmuxSession, &r.ClaudeSessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return r, true, nil
 }
 
 // DeleteSession removes a session by ID.

@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.50.0] - 2026-11-23
+
+### Improved
+
+- **Linear works without per-repo setup.** Once you connect Linear, ticket suggestions and lookups are on in every repo for the teams you're a member of, so you no longer need a `.fleet.local.json` line before anything happens. A repo can still name its own team, or opt out with `{"linear": {"enabled": false}}`.
+- **Tickets from My tickets always attach.** Picking a ticket in `t` now names the branch and hands the ticket to the agent even in a repo that tracks a different team, instead of quietly creating a plain branch.
+
+## [2.49.1] - 2026-11-23
+
+### Fixed
+
+- **Green means mergeable.** The PR badge no longer shows `✓` on an approved, CI-green PR that GitHub still won't merge, such as one held by an approval-policy bot or a branch that's behind its base. Commit statuses (policy-bot, external CI) now count toward the badge too, so a failing one turns it red instead of being skipped.
+- **Questions stop reading as finished.** A session waiting on a question now shows waiting as soon as Claude asks it (Claude Code 2.1.327+), even before the question renders or after you queue a message while it's open, instead of reading finished and dropping out of the `Space` rotation.
+
+## [2.49.0] - 2026-11-22
+
+### Highlights
+
+- **Antigravity CLI sessions.** You can now run Google's `agy` beside Claude, Codex, OpenCode and Copilot: pick **Antigravity** in the `A` picker (or `--agent antigravity` on `fleet add` / `fleet worktree`) and get live status, `r` resume, `Y` approve and agy's own session titles.
+
+### Added
+
+- **Antigravity CLI sessions.** You can now run Google's `agy` beside Claude, Codex, OpenCode and Copilot: pick **Antigravity** in the `A` picker (or `--agent antigravity` on `fleet add` / `fleet worktree`) and get live status, `r` resume, `Y` approve and agy's own session titles.
+- **Choose where worktrees go.** You can now pick where worktrees go in Settings (`S` → Behavior → Worktree location), or set `worktree_path` in `config.json` (or a repo's `.fleet.local.json`) to keep worktrees in one place: `"../{{repo}}.worktrees"` puts them in `fleet.worktrees/<branch>` instead of scattering `fleet-<branch>` folders next to your repo.
+
+### Improved
+
+- **Links you can Cmd+click.** URLs agents print now stay clickable through fleet's tmux, including inside zellij, instead of arriving as plain text.
+- **Idle fleet, idle CPU.** fleet now checks git every 2s only in repos with an active agent, instead of running `git status` in every repo every 2s — on large worktrees that's ~80% of a CPU core back while you're not doing anything.
+
+### Changed
+
+- **One TUI at a time.** Starting a second `fleet` TUI now tells you one is already running instead of doubling CPU and database load. Set `FLEET_ALLOW_MULTIPLE=1` to start one anyway; CLI commands are unaffected.
+
+### Fixed
+
+- **One crash dump per crash.** A dead session no longer writes a new file to `~/.config/fleet/crashes` on every launch, and the folder now keeps only the newest 100.
+- **No more "database is locked".** Background writes no longer fail with `SQLITE_BUSY`, even with CLI commands running alongside the TUI.
+- **Linux restarts fixed.** After an in-place restart on Debian or Ubuntu, `fleet status` no longer calls a running agent "exited", and `fleet send` no longer refuses it as a shell.
+
+## [2.48.1] - 2026-11-08
+
+### Fixed
+
+- **Scripts rank by quota.** Under a least-used `account_strategy`, `fleet worktree` and `fleet add` without `--account` now rank your Claude accounts on live quota like the TUI does, even from a launchd job, instead of always taking the first one with "quota isn't available outside the TUI".
+
+## [2.48.0] - 2026-10-20
+
+### Highlights
+
+- **Let an agent run your fleet.** `fleet answer <session> 2`, `interrupt`, `submit`, `clear`, `restart`, `suspend` and `resume` act on a session without attaching and check the pane afterwards, and `fleet send -wait` hands off a task and returns the agent's reply when it's done (`fleet wait` for several at once). Run `fleet skill install` to teach your agents the new commands.
+
+### Added
+
+- **Let an agent run your fleet.** `fleet answer <session> 2`, `interrupt`, `submit`, `clear`, `restart`, `suspend` and `resume` act on a session without attaching and check the pane afterwards, and `fleet send -wait` hands off a task and returns the agent's reply when it's done (`fleet wait` for several at once). Run `fleet skill install` to teach your agents the new commands.
+- **See every session from the shell.** You can now run `fleet status` to see what every session is doing and which prompt it waits on, live in ~0.2s; `fleet read <session>` prints its last replies.
+
+### Improved
+
+- **TUI follows CLI restarts.** When you restart, resume or suspend a session from the shell (`fleet restart`, `fleet resume`, `fleet suspend`, a `fleet send` wake), an open TUI shows it correctly within ~5s instead of as an error you might restart a second time.
+
+### Fixed
+
+- **Declining a permission settles fast.** After you answer No to a permission prompt, the session reads finished within seconds instead of running for up to 2 minutes.
+- **Folder-trust prompt shows as waiting.** A new session stuck on Claude's "Quick safety check" dialog now reads as needing you instead of running.
+
+## [2.47.1] - 2026-10-15
+
+### Fixed
+
+- **OpenCode 2.x plugin loads** instead of logging "Plugin must export a default definition" on every launch, and 1.x keeps working from the same file. For now, 2.x sessions report status only with OpenCode's background service off (`opencode service set disabled true`).
+
 ## [2.47.0] - 2026-10-04
 
 ### Added
@@ -746,7 +818,13 @@ Initial open-source release.
 - `/ship` release workflow — comment `/ship` on any issue or PR to release
 - Changelog check on PRs with `/no-changelog` escape hatch
 
-[Unreleased]: https://github.com/brizzai/fleet/compare/v2.47.0...HEAD
+[Unreleased]: https://github.com/brizzai/fleet/compare/v2.50.0...HEAD
+[2.50.0]: https://github.com/brizzai/fleet/releases/tag/v2.50.0
+[2.49.1]: https://github.com/brizzai/fleet/releases/tag/v2.49.1
+[2.49.0]: https://github.com/brizzai/fleet/releases/tag/v2.49.0
+[2.48.1]: https://github.com/brizzai/fleet/releases/tag/v2.48.1
+[2.48.0]: https://github.com/brizzai/fleet/releases/tag/v2.48.0
+[2.47.1]: https://github.com/brizzai/fleet/releases/tag/v2.47.1
 [2.47.0]: https://github.com/brizzai/fleet/releases/tag/v2.47.0
 [2.46.0]: https://github.com/brizzai/fleet/releases/tag/v2.46.0
 [2.45.0]: https://github.com/brizzai/fleet/releases/tag/v2.45.0

@@ -84,7 +84,7 @@ func worktreeFlagSet(o *worktreeOpts) *flag.FlagSet {
 	fs.StringVar(&o.base, "base", "", "base branch to branch from (default: the repo's default branch)")
 	fs.StringVar(&o.repoPath, "path", "", "repo to create the worktree in (default: current directory)")
 	fs.StringVar(&o.agentName, "agent", "", "agent to run: "+agent.NameList()+" (default: default_agent config)")
-	fs.StringVar(&o.account, "account", "", "Claude account email to run as (default: chosen by account_strategy config)")
+	fs.StringVar(&o.account, "account", "", "Claude account email to run as (default: chosen by account_strategy config; least-used strategies rank on quota)")
 	fs.BoolVar(&o.noSession, "no-session", false, "create the worktree only, print its path, and start no session")
 	fs.StringVar(&o.prompt, "prompt", "", "first message for the agent, which it starts working on (use - to read stdin)")
 	fs.StringVar(&o.prompt, "p", "", "shorthand for -prompt")
@@ -288,6 +288,7 @@ func runWorktree(args []string) {
 	}
 
 	cfg := config.Load()
+	workspace.SetGlobalWorktreePath(cfg.WorktreePath)
 	ag := resolveLaunchAgent(cfg, opts.agentName, !opts.noSession)
 
 	// Resolve the Claude account before doing any work. A typo here bills the
@@ -312,11 +313,28 @@ func runWorktree(args []string) {
 	if opts.ticket != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		// Warm first: this is a one-shot process, so nothing has read the
-		// keychain yet and every provider would report itself unavailable.
-		ticketing.Warm(ctx)
+		// keychain yet and every provider would report itself unavailable. The
+		// account reading too, since Linear's default keys for a repo that
+		// names no team are the user's own teams, which come from it.
+		warmErrs := ticketing.WarmAccounts(ctx)
 		t, ferr := ticketing.Fetch(ctx, repoPath, opts.ticket)
 		cancel()
 		switch {
+		case errors.Is(ferr, ticket.ErrNotConnected) && len(warmErrs) > 0:
+			// The account reading failed, so the default keys it carries are
+			// missing — this is a network answer wearing a config one's
+			// clothes. Advising a .fleet.local.json edit here would send the
+			// user to fix a setup that works, so name the real failure.
+			for kind, err := range warmErrs {
+				name := kind
+				if p, ok := ticketing.ByKind(kind); ok {
+					name = p.Name()
+				}
+				fmt.Fprintf(os.Stderr, "Couldn't read your %s account, so its teams aren't known yet: %v\n", name, err)
+			}
+			if opts.branch == "" {
+				os.Exit(1)
+			}
 		case errors.Is(ferr, ticket.ErrNotConnected):
 			// No provider will read this key here, which is a configuration
 			// answer rather than a network one — and worth its own words, since
@@ -570,9 +588,22 @@ func unclaimedTicketAdvice(repoPath, id string) string {
 	// line is the only thing telling them what to write. A single Jira example
 	// invites a Linear user to put a team key under a "jira" block, which then
 	// fails a second time and less legibly.
-	return fmt.Sprintf("No tracker in this repo claims %s.\n"+
-		"Name its Linear team or Jira project in .fleet.local.json, e.g.\n"+
-		"  {\"linear\": {\"team\": %q}}   or   {\"jira\": {\"project\": %q}}", id, key, key)
+	//
+	// When Linear is live for this repo, say it already covers your own teams:
+	// someone reading this for a MAGMA ticket is usually not on MAGMA, and
+	// "add the team" alone reads as a step they missed for every team. Only
+	// then — a Jira-only user, or a repo that switched Linear off, would be
+	// told about a setup they don't have.
+	how := "Name its Linear team or Jira project in .fleet.local.json, e.g.\n"
+	// "Defaulting" is: connected, the repo names no team of its own, and the
+	// keys still came back non-empty — your teams, with no switch-off.
+	ownTeams, _, _ := workspace.LinearRepo(repoPath)
+	if lp, ok := ticketing.ByKind("linear"); ok && lp.Available() && len(ownTeams) == 0 && len(lp.Keys(repoPath)) > 0 {
+		how = "Linear covers the teams you're a member of automatically. For another team, or a Jira\n" +
+			"project, name it in .fleet.local.json, e.g.\n"
+	}
+	return fmt.Sprintf("No tracker in this repo claims %s.\n%s"+
+		"  {\"linear\": {\"team\": %q}}   or   {\"jira\": {\"project\": %q}}", id, how, key, key)
 }
 
 // describeTicketFiles summarizes what landed on disk, so the echo-back is

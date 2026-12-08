@@ -458,8 +458,9 @@ Usage:
                            (--base, --path, --agent, --account, --no-session,
                             --prompt, --ticket, --model, --effort,
                             --group, --no-group)
-                           Run from inside a fleet session, add and worktree
-                           put the new session in that session's sidebar group.
+                           Run from inside a fleet session with
+                           auto_group_sessions on, add and worktree put the
+                           new session in that session's sidebar group.
   fleet send <session> <message>  Send a message to a running session
                            (--wait: then wait for the turn and print the reply)
 

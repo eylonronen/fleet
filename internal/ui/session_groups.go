@@ -173,6 +173,18 @@ func (h *Home) leadTicketID(s *session.Session) string {
 	return ticket.IdentifierFromBranch(info.Branch, keys)
 }
 
+// forgetTicketKeys drops the memoized tracker keys and relabels the groups.
+// The keys depend on which trackers are connected and on the account behind
+// each, so anything that changes those — the startup warm-up landing, a
+// connect, a disconnect — makes the memo wrong: group headers would go on
+// showing, or missing, a ticket prefix until a restart.
+func (h *Home) forgetTicketKeys() {
+	h.ticketKeysByRepo = nil
+	if len(h.sessionGroups) > 0 {
+		h.rebuildKeepingCursor()
+	}
+}
+
 // beginCreate records the group the cursor is in as the one the create the
 // user is starting will join. Every user-started create calls it — that is
 // what keeps createGroup from going stale: a create that was abandoned (a
@@ -290,6 +302,7 @@ func (h *Home) moveSessionToGroup(gid string) {
 	}
 	h.retireLeadIfLeaving(s, old)
 	s.SetGroupID(gid)
+	s.SetNoAutoGroup(gid == "") // as SetSessionGroup wrote it
 	h.forgetScopedStateIfLeft(old, session.GetRepoRoot(s.ProjectPath))
 	h.markGroupsChanged()
 	h.collectEmptyGroups()
@@ -321,6 +334,7 @@ func (h *Home) createGroupForSession(sessionID, name string) {
 	old := h.effectiveGroup(s)
 	h.retireLeadIfLeaving(s, old)
 	s.SetGroupID(g.ID)
+	s.SetNoAutoGroup(false) // as CreateGroupFor wrote it
 	h.forgetScopedStateIfLeft(old, session.GetRepoRoot(s.ProjectPath))
 	h.sessionGroups = append(h.sessionGroups, g)
 	h.markGroupsChanged()
@@ -362,14 +376,25 @@ func (h *Home) ungroupAtCursor() {
 		h.setError("group_ungroup_failed", fmt.Errorf("ungroup failed: %w", err))
 		return
 	}
-	for _, s := range h.groupMembers(item.GroupID) {
+	members := h.groupMembers(item.GroupID)
+	for _, s := range members {
 		s.SetGroupID("")
+		s.SetNoAutoGroup(true) // as DeleteGroup wrote it: an Ungroup sticks
 	}
 	h.dropGroup(item.GroupID)
 	h.markGroupsChanged()
-	h.rebuildFlatItems()
-	h.clampCursor()
-	h.syncViewport()
+	// The header the cursor was on is gone. Follow a former member to its row
+	// in the repo trees, rather than leave the cursor wherever the index now
+	// lands — after the last group, that is the "repos" divider, where Enter,
+	// d and . do nothing.
+	if len(members) > 0 {
+		h.revealSession(members[0])
+		h.rebuildAndFollow(members[0].ID)
+	} else {
+		h.rebuildFlatItems()
+		h.clampCursor()
+		h.syncViewport()
+	}
 	h.logAction("ungroup", item.GroupLabel, true)
 	h.setInfo(fmt.Sprintf("Ungrouped %s", item.GroupLabel))
 }
@@ -397,22 +422,54 @@ func (h *Home) dropGroup(id string) {
 	}
 }
 
+// retiredLead is what retireLeadIfLeaving changed on a group, so an undo can
+// put it back: the group's name and lead before, and the label it froze.
+type retiredLead struct {
+	groupID, name, lead, frozen string
+}
+
 // retireLeadIfLeaving freezes a group's label when its lead leaves it (moved
 // elsewhere or deleted), so the group doesn't rename itself after whichever
-// member survives.
-func (h *Home) retireLeadIfLeaving(s *session.Session, groupID string) {
+// member survives. It returns what it changed, nil when s led nothing here.
+func (h *Home) retireLeadIfLeaving(s *session.Session, groupID string) *retiredLead {
 	g := h.groupByID(groupID)
 	if g == nil || g.LeadSessionID != s.ID {
-		return
+		return nil
 	}
+	before := &retiredLead{groupID: g.ID, name: g.Name, lead: g.LeadSessionID}
 	label := h.groupLabel(g)
 	if err := h.storage.RetireGroupLead(g.ID, label); err != nil {
-		return
+		return nil
 	}
 	if g.Name == "" {
 		g.Name = label
 	}
+	before.frozen = g.Name
 	g.LeadSessionID = ""
+	h.markGroupsChanged()
+	return before
+}
+
+// restoreLead undoes retireLeadIfLeaving when the lead's delete is undone, so
+// an unnamed group's label follows its lead's title again. Only what is still
+// as the retire left it goes back: a group renamed, or given a new lead, in
+// the meantime keeps that.
+func (h *Home) restoreLead(r *retiredLead) {
+	if r == nil {
+		return
+	}
+	g := h.groupByID(r.groupID)
+	if g == nil || g.LeadSessionID != "" {
+		return
+	}
+	name := g.Name
+	if name == r.frozen {
+		name = r.name
+	}
+	if err := h.storage.RestoreGroupLead(g.ID, name, r.lead); err != nil {
+		return
+	}
+	g.Name, g.LeadSessionID = name, r.lead
 	h.markGroupsChanged()
 }
 
@@ -670,14 +727,19 @@ func (h *Home) confirmDeleteGroup(item SidebarItem) tea.Cmd {
 	removeWorktrees := h.cfg.GetOriginDeleteRemovesWorktrees()
 
 	var targets []originDeleteTarget
-	var destroyDirs []string
-	dirty, kept := 0, 0
+	var destroyDirs, pathLines []string
+	dirty := 0
 	for _, repo := range checkouts {
 		isWorktree := repoIsWorktreeIn(gitSnap, repo) || h.failedWorktreeRemovals[repo]
 		destroy := removeWorktrees && isWorktree
-		if destroy && h.countUsesOutsideScope(repo, scope) > 0 {
-			destroy = false
-			kept++
+		why := ""
+		switch {
+		case !isWorktree:
+			why = "main clone"
+		case h.countUsesOutsideScope(repo, scope) > 0:
+			destroy, why = false, "used elsewhere"
+		case !removeWorktrees:
+			why = "removal off in Settings"
 		}
 		targets = append(targets, originDeleteTarget{repoPath: repo, destroy: destroy, scope: scope})
 		if destroy {
@@ -686,6 +748,7 @@ func (h *Home) confirmDeleteGroup(item SidebarItem) tea.Cmd {
 				dirty++
 			}
 		}
+		pathLines = append(pathLines, groupDeletePathLine(repo, destroy, why))
 	}
 
 	members := h.groupMembers(scope)
@@ -697,31 +760,37 @@ func (h *Home) confirmDeleteGroup(item SidebarItem) tea.Cmd {
 		}
 	}
 
-	details := []string{fmt.Sprintf("Deletes %d session(s) in %d checkout(s)", len(members), len(checkouts))}
-	if len(destroyDirs) > 0 {
-		details = append(details, fmt.Sprintf("Removes %d worktree director(ies) from disk", len(destroyDirs)))
-	} else {
-		details = append(details, "No directories removed")
+	// One line per checkout saying what happens to it, replacing the counts:
+	// a list of paths beside "removes N, keeps M" left the reader to work out
+	// which was which. With 4 checkouts the old body filled 80x24, so this
+	// spends no more lines than it did.
+	sessions := fmt.Sprintf("%d session(s)", len(members))
+	if running > 0 {
+		sessions += fmt.Sprintf(", %d still running", running)
 	}
-	if kept > 0 {
-		details = append(details, fmt.Sprintf("Keeps %d worktree(s) used outside it", kept))
+	details := []string{"Anything used elsewhere is kept", sessions}
+	const maxPathLines = 4
+	if len(pathLines) > maxPathLines {
+		more := len(pathLines) - maxPathLines
+		pathLines = append(pathLines[:maxPathLines], fmt.Sprintf("…and %d more checkout(s)", more))
 	}
+	details = append(details, pathLines...)
 	if dirty > 0 {
 		details = append(details, fmt.Sprintf("%d worktree(s) have uncommitted changes", dirty))
 	}
-	if running > 0 {
-		details = append(details, fmt.Sprintf("%d session(s) here are still running", running))
-	}
-	details = append(details, checkoutPathLines(checkouts)...)
 	if len(members) > 0 {
 		details = append(details, "Press u to undo within 5s")
 	}
 
 	h.logAction("delete group", item.GroupLabel, true)
-	h.confirmDialog.ShowDanger("Delete group?", item.GroupLabel, details, func() tea.Msg {
+	h.confirmDialog.ShowDanger("Delete everything in this group?", item.GroupLabel, details, func() tea.Msg {
 		return originDeleteMsg{targets: targets}
 	})
-	h.confirmDialog.RequireCheckbox("Yes, delete every session in this group")
+	if len(destroyDirs) > 0 {
+		h.confirmDialog.RequireCheckbox("Yes, delete these sessions and worktrees")
+	} else {
+		h.confirmDialog.RequireCheckbox("Yes, delete these sessions")
+	}
 
 	if len(destroyDirs) == 0 {
 		return nil
@@ -749,6 +818,30 @@ func (h *Home) confirmDeleteGroup(item SidebarItem) tea.Cmd {
 		return worktreeHoldersScannedMsg{gen: gen, holders: holders,
 			dirtyPrefix: dirtyScanPrefix(liveDirty, failed, cachedDirty, len(dirs))}
 	}
+}
+
+// groupDeletePathLineWidth is the text room in a confirm-dialog bullet: the
+// box is 50 wide border-inclusive, padding spends 4 and the bullet 4.
+const groupDeletePathLineWidth = 40
+
+// groupDeletePathLine is one checkout's line in the group delete dialog:
+// "removes  ~/code/api-brz-12" or "keeps    ~/code/web (used elsewhere)".
+// The path gives way from the left, so the worktree's own name — the part that
+// tells two of them apart — survives and the line never wraps.
+func groupDeletePathLine(repo string, removes bool, why string) string {
+	verb, suffix := "removes  ", ""
+	if !removes {
+		verb = "keeps    "
+		if why != "" {
+			suffix = " (" + why + ")"
+		}
+	}
+	path := shortenPath(repo)
+	room := groupDeletePathLineWidth - ansi.StringWidth(verb) - ansi.StringWidth(suffix)
+	if w := ansi.StringWidth(path); room > 1 && w > room {
+		path = "…" + ansi.TruncateLeft(path, w-room+1, "")
+	}
+	return verb + path + suffix
 }
 
 // groupSyncMsg carries what SQLite says about groups, read by the sync sweep.
@@ -802,7 +895,11 @@ func (h *Home) handleGroupSync(msg groupSyncMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	// `fleet remove` can delete a group's last member from another process.
-	if n := len(h.sessionGroups); n > 0 {
+	// Only when SQLite shows a group with no member, though: the collector
+	// opens a write transaction, and this runs on the Update goroutine every
+	// sweep — while another process held the write lock, every keypress
+	// waited behind it.
+	if n := len(h.sessionGroups); n > 0 && anyGroupEmpty(h.sessionGroups, msg.membership) {
 		h.collectEmptyGroups()
 		changed = changed || len(h.sessionGroups) != n
 	}
@@ -811,6 +908,15 @@ func (h *Home) handleGroupSync(msg groupSyncMsg) (tea.Model, tea.Cmd) {
 	}
 	// Arrives on a timer: keep the cursor on its row by identity, even as that
 	// row jumps into a group section.
+	h.rebuildKeepingCursor()
+	return h, nil
+}
+
+// rebuildKeepingCursor rebuilds the sidebar for a change that arrived on a
+// timer rather than a keypress, keeping the cursor on the row it was on by
+// identity. An index can't do that: rows above it come and go, and the cursor
+// would slide onto a neighbour just as a key aimed at the old row lands.
+func (h *Home) rebuildKeepingCursor() {
 	target := h.targetForCursor()
 	h.rebuildFlatItems()
 	if idx := target.find(h.flatItems); idx >= 0 {
@@ -819,7 +925,21 @@ func (h *Home) handleGroupSync(msg groupSyncMsg) (tea.Model, tea.Cmd) {
 		h.clampCursor()
 	}
 	h.syncViewport()
-	return h, nil
+}
+
+// anyGroupEmpty reports whether some group has no session in membership
+// (session id -> group id, as SQLite holds it).
+func anyGroupEmpty(groups []*session.Group, membership map[string]string) bool {
+	used := make(map[string]bool, len(groups))
+	for _, g := range membership {
+		used[g] = true
+	}
+	for _, g := range groups {
+		if !used[g.ID] {
+			return true
+		}
+	}
+	return false
 }
 
 // sameGroups reports whether two group lists say the same thing, in order.

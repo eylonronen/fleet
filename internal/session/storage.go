@@ -60,6 +60,12 @@ type SessionRow struct {
 	// GroupID names the session group (session_groups.id) this session belongs
 	// to; "" = ungrouped. Written at insert and by SetSessionGroup only.
 	GroupID string
+	// NoAutoGroup records that the user took this session out of a group
+	// (Ungroup, "Remove from Group"): a session it starts is then never
+	// grouped with it automatically again. Written by SetSessionGroup,
+	// DeleteGroup and CreateGroupFor only; carried here so SaveSession's
+	// INSERT OR REPLACE doesn't reset it.
+	NoAutoGroup bool
 }
 
 // ShellRow is the persisted form of a drawer shell (a plain non-agent
@@ -244,6 +250,15 @@ func (s *StateDB) migrate() error {
 			return err
 		}
 	}
+	// Set when the user takes a session out of a group, so auto-grouping never
+	// pulls it back in (see SessionRow.NoAutoGroup).
+	if !s.hasColumn("sessions", "no_auto_group") {
+		_, err = s.db.Exec(`ALTER TABLE sessions ADD COLUMN no_auto_group INTEGER NOT NULL DEFAULT 0`)
+		if err != nil {
+			debuglog.Logger.Error("migration failed: add no_auto_group column", "error", err)
+			return err
+		}
+	}
 
 	// Session groups: a cross-repo section of the sidebar holding the sessions
 	// working on one thing (a ticket, an investigation). name "" means "label
@@ -373,14 +388,14 @@ func (s *StateDB) hasColumn(table, column string) bool {
 // SaveSession inserts or replaces a session row.
 func (s *StateDB) SaveSession(row *SessionRow) error {
 	_, err := s.db.Exec(`
-		INSERT OR REPLACE INTO sessions (id, title, project_path, agent, account, status, tmux_session, created_at, last_accessed, acknowledged, claude_session_id, workspace_name, manually_renamed, first_prompt, title_generated, prompt_count, snoozed_until, group_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT OR REPLACE INTO sessions (id, title, project_path, agent, account, status, tmux_session, created_at, last_accessed, acknowledged, claude_session_id, workspace_name, manually_renamed, first_prompt, title_generated, prompt_count, snoozed_until, group_id, no_auto_group)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		row.ID, row.Title, row.ProjectPath, string(agent.Parse(row.Agent)), row.Account, row.Status, row.TmuxSession,
 		row.CreatedAt.Unix(), row.LastAccessed.Unix(), boolToInt(row.Acknowledged),
 		row.ClaudeSessionID, row.WorkspaceName,
 		boolToInt(row.ManuallyRenamed), row.FirstPrompt, boolToInt(row.TitleGenerated),
-		row.PromptCount, timeToUnix(row.SnoozedUntil), row.GroupID,
+		row.PromptCount, timeToUnix(row.SnoozedUntil), row.GroupID, boolToInt(row.NoAutoGroup),
 	)
 	if err != nil {
 		debuglog.Logger.Error("failed to save session", "id", row.ID, "error", err)
@@ -391,7 +406,7 @@ func (s *StateDB) SaveSession(row *SessionRow) error {
 // LoadSessions returns all sessions ordered by creation time.
 func (s *StateDB) LoadSessions() ([]*SessionRow, error) {
 	rows, err := s.db.Query(`
-		SELECT id, title, project_path, agent, account, status, tmux_session, created_at, last_accessed, acknowledged, claude_session_id, workspace_name, manually_renamed, first_prompt, title_generated, prompt_count, snoozed_until, group_id
+		SELECT id, title, project_path, agent, account, status, tmux_session, created_at, last_accessed, acknowledged, claude_session_id, workspace_name, manually_renamed, first_prompt, title_generated, prompt_count, snoozed_until, group_id, no_auto_group
 		FROM sessions ORDER BY created_at
 	`)
 	if err != nil {
@@ -404,8 +419,8 @@ func (s *StateDB) LoadSessions() ([]*SessionRow, error) {
 	for rows.Next() {
 		var r SessionRow
 		var createdAt, lastAccessed, snoozedUntil int64
-		var ack, manuallyRenamed, titleGenerated int
-		if err := rows.Scan(&r.ID, &r.Title, &r.ProjectPath, &r.Agent, &r.Account, &r.Status, &r.TmuxSession, &createdAt, &lastAccessed, &ack, &r.ClaudeSessionID, &r.WorkspaceName, &manuallyRenamed, &r.FirstPrompt, &titleGenerated, &r.PromptCount, &snoozedUntil, &r.GroupID); err != nil {
+		var ack, manuallyRenamed, titleGenerated, noAutoGroup int
+		if err := rows.Scan(&r.ID, &r.Title, &r.ProjectPath, &r.Agent, &r.Account, &r.Status, &r.TmuxSession, &createdAt, &lastAccessed, &ack, &r.ClaudeSessionID, &r.WorkspaceName, &manuallyRenamed, &r.FirstPrompt, &titleGenerated, &r.PromptCount, &snoozedUntil, &r.GroupID, &noAutoGroup); err != nil {
 			debuglog.Logger.Error("failed to scan session row", "error", err)
 			return nil, err
 		}
@@ -413,6 +428,7 @@ func (s *StateDB) LoadSessions() ([]*SessionRow, error) {
 		r.LastAccessed = time.Unix(lastAccessed, 0)
 		r.SnoozedUntil = unixToTime(snoozedUntil)
 		r.Acknowledged = ack != 0
+		r.NoAutoGroup = noAutoGroup != 0
 		r.ManuallyRenamed = manuallyRenamed != 0
 		r.TitleGenerated = titleGenerated != 0
 		sessions = append(sessions, &r)

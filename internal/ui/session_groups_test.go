@@ -773,3 +773,211 @@ func TestGroupHeaderLabelLeavesRoomForPillsAndSnooze(t *testing.T) {
 		}
 	}
 }
+
+// groupHome is a Home holding one group g1 (created an hour ago, so the empty
+// group collector may take it) and the given sessions, all in memory and in
+// SQLite.
+func groupHome(t *testing.T, sessions ...*session.Session) *Home {
+	t.Helper()
+	h := adoptTestHome(t)
+	g := &session.Group{ID: "g1", CreatedAt: time.Now().Add(-time.Hour)}
+	if len(sessions) > 0 && sessions[0].GroupID() == "g1" {
+		g.LeadSessionID = sessions[0].ID
+	}
+	if err := h.storage.CreateGroup(g); err != nil {
+		t.Fatal(err)
+	}
+	h.sessionGroups = []*session.Group{g}
+	for _, s := range sessions {
+		if err := h.storage.SaveSession(s.ToRow()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.sessions = sessions
+	h.rebuildSessionMap()
+	h.rebuildFlatItems()
+	return h
+}
+
+func cursorOn(t *testing.T, h *Home, match func(SidebarItem) bool) {
+	t.Helper()
+	for i, it := range h.flatItems {
+		if match(it) {
+			h.cursor = i
+			return
+		}
+	}
+	t.Fatal("no such row")
+}
+
+// Ungrouping the last group used to leave the cursor on the "repos" divider,
+// where Enter, d and . do nothing. It follows a former member instead, and the
+// Ungroup sticks: that member is marked never to be auto-grouped again.
+func TestUngroupFollowsAFormerMember(t *testing.T) {
+	member := groupedSession(t, "member", "/tmp/grp-ungroup-a", "g1")
+	loose := session.NewSession("loose", "/tmp/grp-ungroup-b")
+	h := groupHome(t, member, loose)
+	cursorOn(t, h, func(it SidebarItem) bool { return it.IsGroupHeader })
+
+	h.ungroupAtCursor()
+
+	got := h.flatItems[h.cursor]
+	if got.IsSpacer || got.Session == nil || got.Session.ID != member.ID {
+		t.Fatalf("cursor on %+v, want the former member's row", got)
+	}
+	if !member.ToRow().NoAutoGroup {
+		t.Fatal("Ungroup didn't mark its member in memory; the next save would clear it")
+	}
+}
+
+func TestClampCursorStepsOffSpacers(t *testing.T) {
+	h := &Home{flatItems: []SidebarItem{{IsGroupHeader: true}, {IsSpacer: true, Divider: "repos"}}, cursor: 1}
+	h.clampCursor()
+	if h.flatItems[h.cursor].IsSpacer {
+		t.Fatal("left on the divider with only a row above it")
+	}
+	h.flatItems = []SidebarItem{{IsSpacer: true, Divider: "repos"}, {Session: session.NewSession("s", "/tmp/s")}}
+	h.cursor = 0
+	h.clampCursor()
+	if h.cursor != 1 {
+		t.Fatalf("cursor %d, want the row below the divider", h.cursor)
+	}
+}
+
+// The undo window closes five seconds after the keypress, and the group it
+// was keeping alive goes. The cursor must stay on the row it was on, or a key
+// pressed just then lands on its neighbour.
+func TestUndoExpiryKeepsTheCursorOnItsRow(t *testing.T) {
+	only := groupedSession(t, "only", "/tmp/grp-expiry-a", "g1")
+	other := session.NewSession("other", "/tmp/grp-expiry-b")
+	h := groupHome(t, only, other)
+	h.deferDelete(sessionDeleteMsg{id: only.ID})
+	repo := session.GetRepoRoot(other.ProjectPath)
+	cursorOn(t, h, func(it SidebarItem) bool { return it.IsCheckoutHeader && it.RepoPath == repo && it.GroupID == "" })
+	want := h.flatItems[h.cursor]
+
+	h.handlePendingDeleteExpire(pendingDeleteExpireMsg{nonce: h.pendingDeletes[0].Nonce})
+
+	if h.groupByID("g1") != nil {
+		t.Fatal("setup: the emptied group wasn't collected")
+	}
+	if got := h.flatItems[h.cursor]; !sameRow(got, want) {
+		t.Fatalf("cursor moved to %+v, want %+v", got, want)
+	}
+}
+
+// Deleting an unnamed group's lead freezes its label; undoing the delete must
+// thaw it, so the label follows the lead's title again.
+func TestUndoRestoresTheGroupsLead(t *testing.T) {
+	lead := groupedSession(t, "lead", "/tmp/grp-lead-a", "g1")
+	other := groupedSession(t, "other", "/tmp/grp-lead-b", "g1")
+	h := groupHome(t, lead, other)
+
+	h.deferDelete(sessionDeleteMsg{id: lead.ID})
+	if g := h.groupByID("g1"); g.LeadSessionID != "" || g.Name == "" {
+		t.Fatalf("setup: delete didn't retire the lead: %+v", g)
+	}
+	h.undoDelete()
+
+	if g := h.groupByID("g1"); g.LeadSessionID != lead.ID || g.Name != "" {
+		t.Fatalf("in memory after undo: %+v, want lead %s and no frozen name", g, lead.ID)
+	}
+	stored, _ := h.storage.LoadGroups()
+	if len(stored) != 1 || stored[0].LeadSessionID != lead.ID || stored[0].Name != "" {
+		t.Fatalf("in SQLite after undo: %+v", stored)
+	}
+}
+
+// Undo said "Restored" into a collapsed group and left the row hidden.
+func TestUndoRevealsTheRowInACollapsedGroup(t *testing.T) {
+	member := groupedSession(t, "member", "/tmp/grp-reveal", "g1")
+	other := groupedSession(t, "other", "/tmp/grp-reveal-b", "g1")
+	h := groupHome(t, member, other)
+	h.repoExpanded[GroupExpandKey("g1")] = false
+	h.deferDelete(sessionDeleteMsg{id: member.ID})
+
+	h.undoDelete()
+
+	if it := h.flatItems[h.cursor]; it.Session == nil || it.Session.ID != member.ID {
+		t.Fatalf("cursor on %+v, want the restored session's row", it)
+	}
+}
+
+// Inside a group, a plain repo's header can hold nothing but a "Creating…"
+// row. `d` there used to unpin the repo with no dialog, dropping it from the
+// sidebar: the pin belongs to the repo, not to the group.
+func TestScopedEmptyRepoHeaderDoesNotUnpin(t *testing.T) {
+	h := groupHome(t)
+	repo := "/tmp/grp-plain-repo"
+	h.pinnedRepos[repo] = true
+	h.pendingWorkspaces = []*PendingWorkspace{{ID: "pending-1", Name: "feat", RepoPath: repo, GroupID: "g1"}}
+
+	h.confirmDeleteHeader(SidebarItem{IsCheckoutHeader: true, RepoPath: repo, GroupID: "g1"})
+
+	if !h.pinnedRepos[repo] {
+		t.Fatal("a group-scoped delete unpinned the repo")
+	}
+	if h.confirmDialog.IsVisible() {
+		t.Fatal("offered to delete a header holding nothing")
+	}
+}
+
+// Inside a group, `d` on a plain repo's header deletes that group's sessions
+// there and keeps the repo pinned, so it must not say it removes the repo.
+func TestScopedRepoHeaderDeleteSaysWhatItDoes(t *testing.T) {
+	member := groupedSession(t, "member", "/tmp/grp-plain-words", "g1")
+	h := groupHome(t, member)
+	repo := session.GetRepoRoot(member.ProjectPath)
+
+	h.confirmDeleteHeader(SidebarItem{IsCheckoutHeader: true, RepoPath: repo, GroupID: "g1"})
+
+	if got := h.confirmDialog.title; got != "Delete sessions in this group?" {
+		t.Fatalf("dialog title %q", got)
+	}
+}
+
+// The sync sweep runs on the Update goroutine every 5s; collecting empty
+// groups opens a write transaction, so it must only happen when one is empty.
+func TestAnyGroupEmpty(t *testing.T) {
+	groups := []*session.Group{{ID: "g1"}, {ID: "g2"}}
+	if anyGroupEmpty(groups, map[string]string{"a": "g1", "b": "g2"}) {
+		t.Fatal("reported an empty group when both have members")
+	}
+	if !anyGroupEmpty(groups, map[string]string{"a": "g1", "b": ""}) {
+		t.Fatal("missed g2 having no member")
+	}
+}
+
+// The group delete dialog says, per checkout, whether it is removed or kept
+// and why, and it fits 80x24 with four checkouts.
+func TestGroupDeleteDialogListsWhatGoesAndWhatStays(t *testing.T) {
+	var ss []*session.Session
+	for _, p := range []string{"/tmp/grp-del-billing-api-brz-12", "/tmp/grp-del-web-brz-12", "/tmp/grp-del-worker-brz-12", "/tmp/grp-del-a-checkout-with-a-very-long-name-brz-12"} {
+		ss = append(ss, groupedSession(t, "s", p, "g1"))
+	}
+	shared := session.NewSession("outside", "/tmp/grp-del-web-brz-12")
+	h := groupHome(t, append(ss, shared)...)
+	for _, s := range ss {
+		h.failedWorktreeRemovals[session.GetRepoRoot(s.ProjectPath)] = true // stands in for "a worktree"
+	}
+	h.width, h.height = 80, 24
+
+	h.confirmDeleteGroup(SidebarItem{IsGroupHeader: true, GroupID: "g1", GroupLabel: "BRZ-12 · Fix login"})
+
+	view := ansi.Strip(h.confirmDialog.View())
+	for _, want := range []string{"Delete everything in this group?", "Anything used elsewhere is kept", "removes  ", "keeps    ", "(used elsewhere)", "Yes, delete these sessions and worktrees"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("dialog missing %q:\n%s", want, view)
+		}
+	}
+	if n := strings.Count(view, "\n") + 1; n > 24 {
+		t.Fatalf("dialog is %d rows, more than 80x24 holds:\n%s", n, view)
+	}
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(line, "removes") || strings.Contains(line, "keeps") {
+			if !strings.HasSuffix(strings.TrimRight(line, " │"), ")") && !strings.Contains(line, "brz-12") {
+				t.Fatalf("a path line wrapped: %q", line)
+			}
+		}
+	}
+}

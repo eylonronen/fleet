@@ -78,9 +78,12 @@ func (s *StateDB) GroupExists(id string) (bool, error) {
 	return n > 0, nil
 }
 
-// SetSessionGroup moves a session into a group ("" = ungrouped).
+// SetSessionGroup moves a session into a group ("" = ungrouped). It is the
+// user's own move, so it also settles whether auto-grouping may touch the
+// session again: taken out of a group, never; put into one, yes.
 func (s *StateDB) SetSessionGroup(sessionID, groupID string) error {
-	_, err := s.db.Exec(`UPDATE sessions SET group_id = ? WHERE id = ?`, groupID, sessionID)
+	_, err := s.db.Exec(`UPDATE sessions SET group_id = ?, no_auto_group = ? WHERE id = ?`,
+		groupID, boolToInt(groupID == ""), sessionID)
 	if err != nil {
 		debuglog.Logger.Error("failed to set session group", "id", sessionID, "group", groupID, "error", err)
 	}
@@ -112,15 +115,27 @@ func (s *StateDB) RetireGroupLead(id, label string) error {
 	return err
 }
 
+// RestoreGroupLead sets a group's name and lead back to what RetireGroupLead
+// replaced, for an undone delete of the lead.
+func (s *StateDB) RestoreGroupLead(id, name, lead string) error {
+	_, err := s.db.Exec(`UPDATE session_groups SET name = ?, lead_session_id = ? WHERE id = ?`, name, lead, id)
+	if err != nil {
+		debuglog.Logger.Error("failed to restore session group lead", "id", id, "error", err)
+	}
+	return err
+}
+
 // DeleteGroup dissolves a group: its members return to their origins (no
-// session is deleted) and the group row goes.
+// session is deleted) and the group row goes. It is the user's Ungroup, so the
+// members are also marked never to be auto-grouped again — otherwise the
+// former lead's next `fleet add` would build the group straight back.
 func (s *StateDB) DeleteGroup(id string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`UPDATE sessions SET group_id = '' WHERE group_id = ?`, id); err != nil {
+	if _, err := tx.Exec(`UPDATE sessions SET group_id = '', no_auto_group = 1 WHERE group_id = ?`, id); err != nil {
 		debuglog.Logger.Error("failed to ungroup sessions", "group", id, "error", err)
 		return err
 	}
@@ -204,6 +219,8 @@ func (s *StateDB) DeleteEmptyGroups(createdBefore time.Time, keep map[string]boo
 //
 // ok is false when lead is not a session in this database (a stale or foreign
 // FLEET_INSTANCE_ID) — nothing is written and the child stays ungrouped.
+// ErrAutoGroupOptedOut means the user took lead out of a group; nothing is
+// written then either.
 func (s *StateDB) JoinLeadGroup(leadID, childID string, now time.Time) (groupID string, created, ok bool, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -212,12 +229,16 @@ func (s *StateDB) JoinLeadGroup(leadID, childID string, now time.Time) (groupID 
 	defer func() { _ = tx.Rollback() }()
 
 	var current string
-	err = tx.QueryRow(`SELECT group_id FROM sessions WHERE id = ?`, leadID).Scan(&current)
+	var optedOut int
+	err = tx.QueryRow(`SELECT group_id, no_auto_group FROM sessions WHERE id = ?`, leadID).Scan(&current, &optedOut)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, false, nil
 	}
 	if err != nil {
 		return "", false, false, err
+	}
+	if optedOut != 0 {
+		return "", false, false, ErrAutoGroupOptedOut
 	}
 	groupID = current
 	if current != "" {
@@ -303,12 +324,17 @@ func (s *StateDB) CreateGroupFor(g *Group, sessionID string) error {
 		debuglog.Logger.Error("failed to create session group", "id", g.ID, "error", err)
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE sessions SET group_id = ? WHERE id = ?`, g.ID, sessionID); err != nil {
+	// The user put it in a group themselves, so auto-grouping may use it again.
+	if _, err := tx.Exec(`UPDATE sessions SET group_id = ?, no_auto_group = 0 WHERE id = ?`, g.ID, sessionID); err != nil {
 		debuglog.Logger.Error("failed to move session into new group", "id", sessionID, "group", g.ID, "error", err)
 		return err
 	}
 	return tx.Commit()
 }
+
+// ErrAutoGroupOptedOut is JoinLeadGroup refusing a lead the user took out of a
+// group (Ungroup, "Remove from Group"): an explicit ungroup must stick.
+var ErrAutoGroupOptedOut = errors.New("session was taken out of a group; not auto-grouping it")
 
 // GroupLabelFromLead is the label an unnamed group shows: its lead's title,
 // led by the ticket the lead's branch carries when there is one ("BRZ-12 ·

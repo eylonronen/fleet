@@ -123,42 +123,72 @@ func TestResolveLaunchGroup(t *testing.T) {
 		t.Fatalf("no session %s", id)
 		return ""
 	}
-	for _, id := range []string{"parent", "a", "b", "c", "d", "e", "f"} {
+	for _, id := range []string{"parent", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j"} {
 		save(id)
+	}
+	on := groupFlags{inherit: true} // auto_group_sessions turned on
+
+	// Off by default: a child launched from a fleet session stays ungrouped,
+	// and its parent stays where it was.
+	if note := resolveLaunchGroup(db, groupFlags{}, "parent", "g"); note != "" || groupOf("g") != "" || groupOf("parent") != "" {
+		t.Fatalf("setting off: note=%q child=%q parent=%q", note, groupOf("g"), groupOf("parent"))
 	}
 
 	// Not launched from a fleet session: ungrouped, nothing printed.
-	if note := resolveLaunchGroup(db, groupFlags{}, "", "a"); note != "" || groupOf("a") != "" {
+	if note := resolveLaunchGroup(db, on, "", "a"); note != "" || groupOf("a") != "" {
 		t.Fatalf("no parent: note=%q group=%q", note, groupOf("a"))
 	}
 	// --no-group wins over a parent, and leaves the parent alone too.
-	resolveLaunchGroup(db, groupFlags{none: true}, "parent", "b")
+	resolveLaunchGroup(db, groupFlags{none: true, inherit: true}, "parent", "b")
 	if groupOf("b") != "" || groupOf("parent") != "" {
 		t.Fatal("--no-group grouped something")
 	}
 	// A stale parent id leaves the child ungrouped rather than failing.
-	if resolveLaunchGroup(db, groupFlags{}, "deleted", "c"); groupOf("c") != "" {
+	if resolveLaunchGroup(db, on, "deleted", "c"); groupOf("c") != "" {
 		t.Fatal("stale parent grouped the child")
 	}
 
 	// Inheritance: the first child creates the group (moving the parent in
 	// with it), the second joins it.
-	if note := resolveLaunchGroup(db, groupFlags{}, "parent", "d"); !strings.Contains(note, "Grouped") {
+	if note := resolveLaunchGroup(db, on, "parent", "d"); !strings.Contains(note, "Grouped") {
 		t.Fatalf("first child note = %q", note)
 	}
 	first := groupOf("d")
 	if first == "" || groupOf("parent") != first {
 		t.Fatalf("first child %q, parent %q — want both in one new group", first, groupOf("parent"))
 	}
-	if note := resolveLaunchGroup(db, groupFlags{}, "parent", "e"); !strings.Contains(note, "Joined") || groupOf("e") != first {
+	if note := resolveLaunchGroup(db, on, "parent", "e"); !strings.Contains(note, "Joined") || groupOf("e") != first {
 		t.Fatalf("second child: note=%q group=%q, want %q", note, groupOf("e"), first)
 	}
 
-	// --group creates by name, overriding the parent.
+	// --group creates by name, overriding the parent, with or without the setting.
 	if note := resolveLaunchGroup(db, groupFlags{name: "BRZ-12"}, "parent", "f"); !strings.Contains(note, "Created group") {
 		t.Fatalf("--group note = %q", note)
 	}
 	if named := groupOf("f"); named == "" || named == first {
 		t.Fatalf("--group put the child in %q", named)
+	}
+
+	// Ungroup sticks: once the user dissolves the group, the former lead's next
+	// child is not grouped, and the lead is not pulled into a new group.
+	if err := db.DeleteGroup(first); err != nil {
+		t.Fatal(err)
+	}
+	if note := resolveLaunchGroup(db, on, "parent", "h"); note != "" || groupOf("h") != "" || groupOf("parent") != "" {
+		t.Fatalf("after Ungroup: note=%q child=%q parent=%q", note, groupOf("h"), groupOf("parent"))
+	}
+	// So does "Remove from Group" — and putting the session back in a group by
+	// hand makes it a parent auto-grouping may use again.
+	if err := db.SetSessionGroup("i", ""); err != nil {
+		t.Fatal(err)
+	}
+	if resolveLaunchGroup(db, on, "i", "j"); groupOf("j") != "" {
+		t.Fatal("a session removed from its group had its child grouped")
+	}
+	if err := db.SetSessionGroup("parent", groupOf("f")); err != nil {
+		t.Fatal(err)
+	}
+	if resolveLaunchGroup(db, on, "parent", "j"); groupOf("j") != groupOf("f") {
+		t.Fatalf("parent moved into a group by hand: child in %q, want %q", groupOf("j"), groupOf("f"))
 	}
 }

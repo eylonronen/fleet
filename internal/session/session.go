@@ -117,6 +117,8 @@ type Session struct {
 	// `fleet wt`) can move this session into a group, and the UI's sync sweep
 	// mirrors that here. Guarded by mu.
 	groupID string
+	// noAutoGroup mirrors SessionRow.NoAutoGroup, so ToRow keeps it.
+	noAutoGroup bool
 
 	hookStatus       string
 	hookReason       string // SessionEnd's reason for the hook above, "" on every other event
@@ -608,6 +610,14 @@ func (s *Session) SetGroupID(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.groupID = id
+}
+
+// SetNoAutoGroup mirrors in memory what StateDB.SetSessionGroup, DeleteGroup
+// and CreateGroupFor wrote: whether the user took this session out of a group.
+func (s *Session) SetNoAutoGroup(v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.noAutoGroup = v
 }
 
 // IsSnoozed reports whether the session's own snooze is still in effect at now.
@@ -2309,6 +2319,7 @@ func (s *Session) ToRow() *SessionRow {
 		PromptCount:     s.PromptCount,
 		SnoozedUntil:    s.snoozedUntil,
 		GroupID:         s.groupID,
+		NoAutoGroup:     s.noAutoGroup,
 	}
 }
 
@@ -2447,6 +2458,7 @@ func FromRow(row *SessionRow) *Session {
 		// not snoozed, so nothing renders stale in the meantime.
 		snoozedUntil: row.SnoozedUntil,
 		groupID:      row.GroupID,
+		noAutoGroup:  row.NoAutoGroup,
 		tmuxSession:  ts,
 		loadedDead:   status == StatusError,
 		loadedAt:     time.Now(),

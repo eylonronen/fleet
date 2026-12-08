@@ -394,23 +394,29 @@ func runRemove(selector string) {
 		os.Exit(1)
 	}
 
+	// A group this session led keeps the label it was showing rather than
+	// renaming itself after whichever member survives. Worked out BEFORE the
+	// kill: it can wait on a tracker, and a Ctrl+C during that wait must not
+	// leave a row behind whose tmux session is already gone. A named group
+	// keeps its name anyway (RetireGroupLead ignores the label), so only an
+	// unnamed one pays for the lookup.
+	groups, _ := storage.LoadGroups()
+	label := ""
+	for _, g := range groups {
+		if g.LeadSessionID == match.ID && g.Name == "" {
+			label = leadLabel(match)
+			break
+		}
+	}
+
 	// Kill tmux session if alive.
 	ts := tmux.ReconnectSession(match.TmuxSession, match.Title, match.ProjectPath)
 	if ts.Exists() {
 		_ = ts.Kill()
 	}
 
-	// A group this session led keeps the label it was showing rather than
-	// renaming itself after whichever member survives.
-	if groups, err := storage.LoadGroups(); err == nil {
-		label := ""
-		for _, g := range groups {
-			if g.LeadSessionID != match.ID {
-				continue
-			}
-			if label == "" {
-				label = leadLabel(match)
-			}
+	for _, g := range groups {
+		if g.LeadSessionID == match.ID {
 			_ = storage.RetireGroupLead(g.ID, label)
 		}
 	}

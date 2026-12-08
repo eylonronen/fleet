@@ -2,4 +2,4 @@
 type: added
 highlight: true
 ---
-**Session groups** — When a session spins up worktrees in other repos (`fleet wt` through the fleet skill), those sessions and the one that launched them now share one sidebar section instead of scattering across three repos. Use `.` → "Move to Group…" to group sessions yourself, `R` on a group header to rename it, and `d` on it to delete the whole group's sessions and worktrees.
+**Session groups** — You can now gather the sessions working on one thing (a ticket across three repos) into one sidebar section: `.` → "Move to Group…" groups a session, `R` on a group header renames it, and `d` deletes the group's sessions and worktrees. Turn on Settings → "Group sessions agents start" and the worktrees an agent spins up with `fleet wt` join its group on their own.

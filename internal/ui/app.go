@@ -87,6 +87,8 @@ type PendingDelete struct {
 	WorkspaceName string
 	UnpinRepo     bool // unpin the repo from the sidebar on finalize (header delete)
 	DeletedAt     time.Time
+	// RetiredLead is the group lead this delete retired, restored by undo.
+	RetiredLead *retiredLead
 }
 
 // Message types.
@@ -1364,10 +1366,7 @@ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h.handleGroupSync(msg)
 
 	case ticketsWarmedMsg:
-		h.ticketKeysByRepo = nil
-		if len(h.sessionGroups) > 0 {
-			h.rebuildFlatItems()
-		}
+		h.forgetTicketKeys()
 		return h, nil
 
 	case externalRemovalsMsg:
@@ -2061,6 +2060,7 @@ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		h.worktreeDialog = dialog
 		return h, cmd
 	case linearDisconnectedMsg:
+		h.forgetTicketKeys()
 		h.connectLinear.Show() // re-reads the (now empty) credential state
 		// Show() resets the dialog's error, so the failure is applied after it,
 		// not before. Forwarding is what makes a refused keychain delete visible
@@ -2070,16 +2070,19 @@ func (h *Home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		h.connectLinear = dialog
 		return h, cmd
 	case linearConnectedMsg:
+		h.forgetTicketKeys()
 		dialog, cmd := h.connectLinear.Update(msg)
 		h.connectLinear = dialog
 		h.setInfo("Linear connected — " + msg.workspace.Name)
 		return h, cmd
 	case jiraDisconnectedMsg:
+		h.forgetTicketKeys()
 		h.connectJira.Show() // re-reads the (now empty) credential state
 		dialog, cmd := h.connectJira.Update(msg)
 		h.connectJira = dialog
 		return h, cmd
 	case jiraConnectedMsg:
+		h.forgetTicketKeys()
 		dialog, cmd := h.connectJira.Update(msg)
 		h.connectJira = dialog
 		h.setInfo("Jira connected — " + msg.account.Name)
@@ -4782,6 +4785,14 @@ func (h *Home) clampCursor() {
 	if len(h.flatItems) > 0 && h.flatItems[h.cursor].IsRepoHeader {
 		h.cursor = NextSelectableItem(h.flatItems, h.cursor, 1)
 	}
+	// A spacer (blank line, the "repos" divider) is never a row to act on.
+	if len(h.flatItems) > 0 && h.flatItems[h.cursor].IsSpacer {
+		if next := NextSelectableItem(h.flatItems, h.cursor, 1); next != h.cursor {
+			h.cursor = next
+		} else {
+			h.cursor = NextSelectableItem(h.flatItems, h.cursor, -1)
+		}
+	}
 }
 
 // canAutoExpand reports whether a group may be opened without the user asking.
@@ -4920,8 +4931,14 @@ func (h *Home) confirmDeleteHeader(item SidebarItem) tea.Cmd {
 	// to destroy (not instant-unpin) and actually removes the leftover.
 	isWorktree := h.repoIsWorktree(repoPath) || h.failedWorktreeRemovals[repoPath]
 
-	// Empty plain repo: instant unpin, no dialog (unchanged behavior).
+	// Empty plain repo: instant unpin, no dialog (unchanged behavior). Top
+	// level only: inside a group the header can be holding just a "Creating…"
+	// row, and the pin belongs to the repo, not to the group.
 	if count == 0 && !isWorktree && outside == 0 {
+		if scope != "" {
+			h.setInfo("Nothing to delete here yet")
+			return nil
+		}
 		return h.unpinRepoHeader(repoPath)
 	}
 
@@ -4958,6 +4975,12 @@ func (h *Home) confirmDeleteHeader(item SidebarItem) tea.Cmd {
 	case isWorktree: // empty worktree
 		title = "Remove Worktree?"
 		details = append([]string{"Removes the worktree directory"}, h.worktreeDeleteWarnings(repoPath, cachedDirty)...)
+	case scope != "": // real repo inside a group: it stays pinned
+		title = "Delete sessions in this group?"
+		details = []string{
+			fmt.Sprintf("Deletes %d session(s) here — repo and folder kept", count),
+			"Press u to undo within 5s",
+		}
 	default: // real repo with sessions
 		title = "Remove repo from fleet?"
 		details = []string{
@@ -6910,7 +6933,7 @@ func (h *Home) deferDelete(msg sessionDeleteMsg) (tea.Model, tea.Cmd) {
 
 	// A group this session led keeps the label it is showing now, rather than
 	// falling back to "group · N sessions" once its lead is gone.
-	h.retireLeadIfLeaving(s, h.effectiveGroup(s))
+	retired := h.retireLeadIfLeaving(s, h.effectiveGroup(s))
 
 	// Delete from SQLite immediately (crash-safe).
 	if err := h.storage.DeleteSession(msg.id); err != nil {
@@ -6949,6 +6972,7 @@ func (h *Home) deferDelete(msg sessionDeleteMsg) (tea.Model, tea.Cmd) {
 		WorkspaceName: msg.workspaceName,
 		UnpinRepo:     msg.unpinRepo,
 		DeletedAt:     time.Now(),
+		RetiredLead:   retired,
 	})
 
 	// Show undo flash.
@@ -6992,9 +7016,11 @@ func (h *Home) undoDelete() (tea.Model, tea.Cmd) {
 	h.rebuildSessionMap()
 	h.workerMu.Unlock()
 
-	// Expand repo group and rebuild sidebar — in the session group it
-	// returns to, when it had one.
-	h.repoExpanded[scopedKey(h.effectiveGroup(pd.Session), pd.RepoPath)] = true
+	h.restoreLead(pd.RetiredLead)
+
+	// Open every level above the restored row — its session group, origin and
+	// checkout — or a collapsed group hides the session undo just announced.
+	h.revealSession(pd.Session)
 	h.rebuildFlatItems()
 
 	// Move cursor to restored session.
@@ -7036,9 +7062,9 @@ func (h *Home) handlePendingDeleteExpire(msg pendingDeleteExpireMsg) (tea.Model,
 		before := len(h.sessionGroups)
 		h.collectEmptyGroups()
 		if len(h.sessionGroups) != before {
-			h.rebuildFlatItems()
-			h.clampCursor()
-			h.syncViewport()
+			// On a timer, five seconds after the keypress: keep the cursor on
+			// its row, or a key pressed now lands on the row below.
+			h.rebuildKeepingCursor()
 		}
 	}
 
@@ -9841,6 +9867,10 @@ func (h *Home) checkoutContextMenu() (string, []ContextMenuItem) {
 		}
 	case h.repoIsWorktree(repo) || h.failedWorktreeRemovals[repo]:
 		kind, deleteLabel = "worktree", "Remove Worktree"
+	case item.GroupID != "":
+		// Inside a group the repo stays pinned: the delete reaches only the
+		// sessions this group holds here (confirmDeleteHeader's scoped case).
+		deleteLabel = "Delete Sessions Here"
 	case len(h.sessionsInScope(repo, item.GroupID)) == 0:
 		deleteLabel = "Unpin Repo"
 	}

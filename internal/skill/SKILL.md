@@ -72,19 +72,24 @@ It takes the same session-shaping flags as `fleet wt`: `-p` (including `-p -` fo
 `--agent`, `--account`, `--model`, `--effort`, `--group`, `--no-group`. Bare `fleet add` with no arguments prints
 usage rather than starting anything.
 
-## Sessions you start are grouped with you
+## Session groups
 
-When you run `fleet wt` or `fleet add` from inside a fleet session, the new session joins
-**your session's sidebar group**. If you have no group yet, one is created with you as its
-lead, and you move into it too. So the investigation you fan out across three services
-shows up to the user as one section, not three entries scattered under three repos.
-Sessions you start from a session you started join the same group (groups never nest).
+A sidebar group gathers sessions working on one thing (a ticket across three services)
+into one section. Grouping is the user's choice, never yours to make for them.
 
+- **Automatic grouping is a user setting, off by default** (`auto_group_sessions`). Only
+  when the user has turned it on does `fleet wt` or `fleet add` run from inside a fleet
+  session put the new session in **your session's group**. If you have no group yet, one
+  is created with you as its lead, and you move into it too. Sessions you start from a
+  session you started join the same group (groups never nest). If the user took a
+  session out of a group, its sessions are not grouped again automatically.
 - `--group <name>` puts the session in the group with exactly that name, creating it if
-  needed. Use it when the work has a name the user will recognize, like a ticket key.
-- `--no-group` launches it ungrouped, for unrelated work you are handing off.
-- The command prints which group the session joined. Grouping never fails a launch: a
-  grouping error costs the sidebar section, never the session.
+  needed. **Pass it only when the user asks for a group**: it works whatever the setting
+  says, so passing it on your own opts the user into a sidebar they didn't ask for.
+- `--no-group` launches it ungrouped even when the setting is on, for unrelated work you
+  are handing off.
+- The command prints which group the session joined, if any. Grouping never fails a
+  launch: a grouping error costs the sidebar section, never the session.
 
 ## Choose the model and effort
 

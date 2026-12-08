@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -234,6 +235,38 @@ func TestDeleteGroupUngroupsMembers(t *testing.T) {
 	}
 	if groups, _ := db.LoadGroups(); len(groups) != 0 {
 		t.Fatalf("group survived: %+v", groups)
+	}
+}
+
+// An Ungroup marks its members; the mark must survive SaveSession's INSERT OR
+// REPLACE (which resets any column it doesn't list), and JoinLeadGroup must
+// honour it.
+func TestUngroupMarkSurvivesSaveAndBlocksAutoGrouping(t *testing.T) {
+	db := openGroupTestDB(t)
+	_ = db.CreateGroup(&Group{ID: "g", LeadSessionID: "lead", CreatedAt: time.Now()})
+	saveRow(t, db, "lead", "g")
+	saveRow(t, db, "child", "")
+	if err := db.DeleteGroup("g"); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := db.LoadSessions()
+	var lead *SessionRow
+	for _, r := range rows {
+		if r.ID == "lead" {
+			lead = r
+		}
+	}
+	if lead == nil || !lead.NoAutoGroup {
+		t.Fatalf("Ungroup didn't mark its member: %+v", lead)
+	}
+	if err := db.SaveSession(FromRow(lead).ToRow()); err != nil { // a status persist, say
+		t.Fatal(err)
+	}
+	if _, _, _, err := db.JoinLeadGroup("lead", "child", time.Now()); !errors.Is(err, ErrAutoGroupOptedOut) {
+		t.Fatalf("JoinLeadGroup after Ungroup and a save: err=%v, want ErrAutoGroupOptedOut", err)
+	}
+	if got := groupOf(t, db, "child"); got != "" {
+		t.Fatalf("child grouped under an ungrouped lead: %q", got)
 	}
 }
 

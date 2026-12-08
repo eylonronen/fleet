@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -281,12 +282,15 @@ type groupFlags struct {
 	name string
 	// none is --no-group: launch ungrouped even when run from inside a session.
 	none bool
+	// inherit is not a flag: it is the auto_group_sessions setting, which
+	// alone lets a session started from inside another join its group.
+	inherit bool
 }
 
 // registerGroupFlags binds --group and --no-group into g.
 func registerGroupFlags(fs *flag.FlagSet, g *groupFlags) {
-	fs.StringVar(&g.name, "group", "", "sidebar group to put the session in, joined by name or created (default: the group of the fleet session running this command)")
-	fs.BoolVar(&g.none, "no-group", false, "don't group the session with the fleet session running this command")
+	fs.StringVar(&g.name, "group", "", "sidebar group to put the session in, joined by name or created (default: none, or with auto_group_sessions on, the group of the fleet session running this command)")
+	fs.BoolVar(&g.none, "no-group", false, "don't group the session with the fleet session running this command, even with auto_group_sessions on")
 }
 
 // validateGroupFlags rejects the combinations that can't mean anything. An
@@ -313,12 +317,15 @@ func validateGroupFlags(fs *flag.FlagSet, g *groupFlags) error {
 // resolveLaunchGroup puts a CLI-launched session (childID, already saved) in
 // its sidebar group and returns the line to print about it, if any.
 //
-// The default is inheritance: every fleet pane exports its session id, so a
-// session that runs `fleet wt` through the skill is the parent of what it
-// creates. The child joins the parent's group — or, when the parent has none,
-// a new group led by the parent, which moves the parent into it too. That is
-// how "one ticket across five services" ends up as one sidebar section with no
-// flag at all. Groups are flat: a grandchild joins the same group.
+// --group joins by name. Without it, nothing is grouped unless the user turned
+// on auto_group_sessions: grouping rearranges the sidebar, and an agent running
+// `fleet wt` must not do that for someone who never asked for groups. With it
+// on, every fleet pane exports its session id, so a session that runs `fleet
+// wt` through the skill is the parent of what it creates. The child joins the
+// parent's group — or, when the parent has none, a new group led by the
+// parent, which moves the parent into it too. A parent the user took out of a
+// group (Ungroup, "Remove from Group") is never pulled back in. Groups are
+// flat: a grandchild joins the same group.
 //
 // Never fatal. The session is already running and saved by the time this is
 // called, and a grouping failure costs a sidebar section, never the session.
@@ -339,11 +346,14 @@ func resolveLaunchGroup(storage *session.StateDB, g groupFlags, parentID, childI
 			return fmt.Sprintf("Joined group '%s'", g.name)
 		}
 	}
-	if parentID == "" {
+	if parentID == "" || !g.inherit {
 		return ""
 	}
 	_, created, ok, err := storage.JoinLeadGroup(parentID, childID, now)
 	switch {
+	case errors.Is(err, session.ErrAutoGroupOptedOut):
+		debuglog.Logger.Info("parent was ungrouped by the user; left the child ungrouped", "parent", parentID)
+		return ""
 	case err != nil:
 		debuglog.Logger.Error("group inheritance failed; left ungrouped", "parent", parentID, "err", err)
 		return ""

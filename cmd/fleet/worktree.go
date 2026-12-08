@@ -472,7 +472,7 @@ func runWorktree(args []string) {
 		prompt:  prompt,
 		model:   opts.model,
 		effort:  opts.effort,
-		group:   opts.group,
+		group:   groupFlags{name: opts.group.name, none: opts.group.none, inherit: cfg.IsAutoGroupSessions()},
 	}, storage, launchNotes{
 		startFailPrefix: fmt.Sprintf("Created worktree %s, but ", info.Path),
 		keptOnTeardown:  fmt.Sprintf(" The worktree %s was kept.", info.Path),

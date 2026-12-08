@@ -268,7 +268,7 @@ func runAdd(args []string) {
 		prompt:  prompt,
 		model:   opts.model,
 		effort:  opts.effort,
-		group:   opts.group,
+		group:   groupFlags{name: opts.group.name, none: opts.group.none, inherit: cfg.IsAutoGroupSessions()},
 	}, storage, launchNotes{})
 
 	fmt.Printf("Created %s session '%s' (%s) in %s\n", ag.DisplayName(), title, s.ID, path)
